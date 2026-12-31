@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 priv fn active(status: str) -> bool {
     status == "queued" || status == "preparing" || status == "starting" || status == "running" || status == "streaming"
 }

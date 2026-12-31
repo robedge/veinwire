@@ -1,6 +1,6 @@
 Package {
-    name: "pulse"
-    entry: "pulse.main"
+    name: "veinwire"
+    entry: "veinwire.main"
     ffi: Ffi {}
     deps: [
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }

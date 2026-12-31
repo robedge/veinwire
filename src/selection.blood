@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 priv struct Mark {
     drag: bool = false, a: u64 = 0, b: u64 = 0, text: str = "", url: str = ""
@@ -41,7 +41,7 @@ priv fn capture_line(mut s:State,mut band:Band,d:Layout,j:u64) {
 
 priv fn copy_selection(mut s:State) needs { std.sys.Process } {
     let cmd=std.sys.command("/bin/sh")
-    cmd.args=["-c","printf '%s' \"$$1\" | /usr/bin/pbcopy","pulse-copy",s.mark.text.clone()]
+    cmd.args=["-c","printf '%s' \"$$1\" | /usr/bin/pbcopy","veinwire-copy",s.mark.text.clone()]
     cmd.timeout_ns=3000000000
     s.mark=Mark {}
     s.notice="Could not copy selection"

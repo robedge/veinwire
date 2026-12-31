@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 priv fn editor_row(d: Layout) -> u64 { d.h-d.tail+if d.tail>6 { 3 } else { 2 } }
 priv fn model_row(d: Layout) -> u64 { editor_row(d)+d.editor }

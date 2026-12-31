@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 priv fn compose(mut s: State) {
     s.focus = ""

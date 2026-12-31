@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 priv const INK: str = "\x1b[48;2;9;9;9m"
 priv const PANEL: str = "\x1b[48;2;22;20;21m"
@@ -45,7 +45,7 @@ test "terminal content stays inside its cells" {
     assert fit("界ab", 3) == "界a"
     assert clean("\x1b[2J") == "[2J"
     let s = State {}
-    assert frame(mut s, 90, 25).contains("PULSE")
+    assert frame(mut s, 90, 25).contains("VEINWIRE")
 }
 
 

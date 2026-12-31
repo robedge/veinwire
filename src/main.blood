@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 priv fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) needs { std.sys.Tty, std.sys.Stdio } {
     std.sys.Stdio.write_out("\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[<u\x1b[?1049l") ?? ()
@@ -8,7 +8,7 @@ priv fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) needs { std.sys.Tty, std.s
 priv fn run(mut s: State, fd: std.os.Fd) needs { std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let mode = std.sys.Tty.raw_mode(fd)?
     defer restore(fd, mode)
-    std.sys.Stdio.write_out("\x1b[?1049h\x1b[>1u\x1b[?25l\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[H  PULSE / Loading threads…")?
+    std.sys.Stdio.write_out("\x1b[?1049h\x1b[>1u\x1b[?25l\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[H  VEINWIRE / Loading threads…")?
     if !s.demo { refresh(mut s, "") }
     let buf = std.bytes.Bytes.new()
     let next: u64 = if s.connected { std.sys.Clock.now()+180000000 } else { 0 }
@@ -73,7 +73,7 @@ priv fn run(mut s: State, fd: std.os.Fd) needs { std.sys.Stdio, std.sys.Tty, std
         }
         let remaining = next.saturating_sub(std.sys.Clock.now())
         let wait = if remaining < 250000000 { remaining } else { 250000000 }
-        let n = std.sys.read_fd_within(0, "pulse", mut buf, wait, true) catch {
+        let n = std.sys.read_fd_within(0, "veinwire", mut buf, wait, true) catch {
             std.sys.IoError { kind, path } => {
                 if kind is .TimedOut { continue }
                 fail std.sys.IoError { kind, path }
@@ -104,14 +104,14 @@ pub fn main() fails { std.sys.IoError } {
         let args = std.os.args()
         let arg = if args.len() > 0 { args[0].clone() } else { "--all" }
         if arg == "--help" || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
-            std.sys.Stdio.write_out("Run in a terminal: pulse [project-path | --all | --demo]\n")?
+            std.sys.Stdio.write_out("Run in a terminal: veinwire [project-path | --all | --demo]\n")?
             return
         }
         let s = if arg == "--demo" { demo() } else { State { project: arg.clone() } }
         let home = std.sys.Env.var("HOME") ?? ""
         let base = std.sys.Env.var("T3CODE_HOME") ?? "$home/.t3"
-        s.root = std.sys.Env.var("PULSE_ROOT") ?? "."
-        s.hosted = (std.sys.Env.var("PULSE_OWNS_HOST") ?? "") == "1"
+        s.root = std.sys.Env.var("VEINWIRE_ROOT") ?? "."
+        s.hosted = (std.sys.Env.var("VEINWIRE_OWNS_HOST") ?? "") == "1"
         s.db = "$base/userdata/statev2.sqlite"
         let config = std.sys.Fs.read_text("$base/userdata/settings.json") ?? ""
         let manifest = std.sys.Fs.read_text("$base/userdata/model-manifest.json") ?? ""

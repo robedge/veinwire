@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 // Watching a child never changes the side-chat draft or its send target.
 priv struct Watch {

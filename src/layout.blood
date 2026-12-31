@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 @derive(Copy)
 priv struct Layout {
@@ -30,10 +30,12 @@ priv fn nav_pane(s: State, d: Layout, rows: Vec<Row>, shown: Vec<u64>) -> Pane {
     let pane = Pane { width: w, bg: RAIL }
     if d.head == 4 { blank(mut pane) }
     let brand = Band { bg: RAIL }
-    add(mut brand,"  ◢◤ ",BLOOD,true)
-    add(mut brand,"PULSE",WHITE,true)
+    let mark = if w<24 { "  " } else { "  ◢◤ " }
+    add(mut brand,mark,BLOOD,true)
+    let brand_name = "VEINWIRE"
+    add(mut brand,brand_name,WHITE,true)
     let mode = if s.demo { "DEMO" } else if s.hosted { "HOST" } else if s.connected { "LIVE" } else { "T3" }
-    add(mut brand," ".repeat(w-14-mode.len()),SUBTLE)
+    add(mut brand," ".repeat(w-4-mark.str_width()-brand_name.str_width()-mode.len()),SUBTLE)
     add(mut brand,"● ",if s.connected { GREEN } else { CORAL })
     add(mut brand,mode,SOFT)
     pane.bands.push(move brand)

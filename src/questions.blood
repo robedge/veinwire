@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 priv struct Answer { label: str, detail: str, preview: str }
 priv struct Question { text: str, multiple: bool, answers: Vec<Answer> }

@@ -1,6 +1,6 @@
-/pulse-ui
-/pulse-next
-/.pulse-lan
+/veinwire-ui
+/veinwire-next
+/.veinwire-lan
 /.blood/
 .DS_Store
 .env

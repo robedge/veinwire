@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 // Palette uses 24-bit sRGB. Every text run is measured in terminal cells.
 priv const BASE: u32 = 0x0e0e11

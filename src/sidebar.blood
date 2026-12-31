@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 priv struct Row { name: str = "", count: u64 = 0, label: str, index: u64, key: str = "" }
 priv fn section(t: Thread) -> u64 {

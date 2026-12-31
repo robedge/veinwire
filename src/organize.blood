@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 priv fn organize(mut s: State) {
     if s.selected >= s.threads.len() { return }

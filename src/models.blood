@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 priv struct Choice { provider: str, name: str, model: str, option: str = "", levels: Vec<str> = [] }
 priv fn catalog(s: State, config: str, manifest: str, cache: str) -> Vec<Choice> needs { std.sys.Process } fails { std.json.Bad } {

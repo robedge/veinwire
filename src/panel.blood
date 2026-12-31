@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 priv struct Detail { text: str, action: str = "" }
 priv fn details(mut s: State) needs { std.sys.Process } {

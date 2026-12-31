@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 priv struct Piece { value: str, style: str, close: str = "" }
 priv struct Rendered { value: str, width: u64 }

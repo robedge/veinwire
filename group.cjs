@@ -52,7 +52,7 @@ async function main() {
     sourceThreadId:threadId,targetThreadId:child,sourcePoint:{type:'latest_stable'},
     sideChat:true,title:name || 'Side chat'
   } : {type:'thread.group.set',commandId:randomUUID(),threadId,group,expectedGroup}
-  const session=JSON.parse(run('t3',['auth','session','issue','--json','--ttl','1m','--label','Pulse workspace','--scope','orchestration:read','--scope','orchestration:operate']))
+  const session=JSON.parse(run('t3',['auth','session','issue','--json','--ttl','1m','--label','Veinwire workspace','--scope','orchestration:read','--scope','orchestration:operate']))
   try {
     await dispatch(port,session.token,payload)
     console.log(fork ? child : (group?.id || ''))

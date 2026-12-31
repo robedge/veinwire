@@ -1,5 +1,5 @@
 ---
-name: pulse-repo
+name: veinwire-repo
 description: Resolve the repository for Git and pull request work in a multi-repo project. Use before creating a PR, choosing a repository for a branch, or when T3 pull_request_create reports several repositories.
 ---
 

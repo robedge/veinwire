@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 priv struct Thread {
     secondary: bool = false, settled: bool = false, group: str = "", group_name: str = "",

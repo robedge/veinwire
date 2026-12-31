@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 priv struct Skill { name: str, source: str, search: str }
 priv struct SkillMenu {
@@ -47,7 +47,7 @@ priv fn discover_skills(s: State) -> Vec<Skill> needs { std.sys.Process } {
           cursor*) providers=(.cursor) ;;
           *) providers=(.claude .codex .cursor) ;;
         esac
-        function pulse_skills {
+        function veinwire_skills {
           local location="$$1" base="$$2" folder file
           [[ -d "$$base" && "$$base" == /* ]] || return
           for folder in $$providers .agents; do
@@ -56,10 +56,10 @@ priv fn discover_skills(s: State) -> Vec<Skill> needs { std.sys.Process } {
             done
           done
         }
-        pulse_skills Project "$$2"
-        pulse_skills User "$$HOME"
+        veinwire_skills Project "$$2"
+        veinwire_skills User "$$HOME"
         exit 0
-        ""","pulse-skills",provider,path]
+        ""","veinwire-skills",provider,path]
     cmd.timeout_ns = 1500000000
     let result = std.sys.Process.run(cmd) catch {
         std.sys.Nonzero { .. } => { return [] },

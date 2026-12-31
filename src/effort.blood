@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 priv fn claude_levels(manifest: str, slug: str) -> Vec<str> fails { std.json.Bad } {
     let provider = std.json.Cursor.new(manifest).field("manifest")?.field("providers")?.field("claudeAgent")?

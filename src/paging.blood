@@ -1,4 +1,4 @@
-namespace pulse
+namespace veinwire
 
 priv const PAGE: u64 = 100
 priv struct Boundary { at: str = "", seq: u64 = 0 }
