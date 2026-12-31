@@ -103,11 +103,13 @@ priv fn footer(s: State,d: Layout,mut page: Surface) {
     add(mut line,"$pad│",stroke)
     add(mut line," ▾ ",PINK,false,FIELD)
     let effort = current_effort(s)
-    let budget = message_width(d)-13
+    let gap = "  "
+    let budget = message_width(d)-13-gap.str_width()
     let tag = if effort.is_empty() { "" } else { "  ·  ${effort_name(effort)}" }
     let size = if tag.str_width()+8 < budget { tag.str_width() } else { 0 }
     add(mut line,clip_label(label,budget-size),SOFT,false,FIELD)
     if size>0 { add(mut line,tag,PINK,true,FIELD) }
+    add(mut line,gap,TEXT,false,FIELD)
     add(mut line,if s.skills.open { " Pick ↵ " } else { " Send ↵ " },if draft_text.is_empty() { SOFT } else { BASE },true,if draft_text.is_empty() { EDGE } else { BLOOD })
     add(mut line,"  ",TEXT,false,FIELD)
     add(mut line,"│",stroke)
@@ -185,4 +187,21 @@ priv fn frame(mut s: State,w: u64,h: u64) -> str {
     let page = surface(mut s,d)
     paint(mut rt,page,0)
     rt.capture_text()
+}
+
+test "effort and send button keep a two-cell gap at every width" {
+    let s = demo()
+    s.threads[0].effort = "effort=medium"
+    s.threads[0].model = "a-long-model-name-for-narrow-terminal-testing"
+    for w in [64u64,112,152] {
+        let d = layout(s,w,32)
+        let text = frame(mut s,w,32)
+        assert text.contains("Medium   Send ↵")
+        let edge = d.left+d.center-d.margin
+        let y = model_row(d)
+        let start = edge-9
+        let gap = start-1
+        assert click(mut s,"\x1b[<0;$start;${y}M",w,32) == "\r"
+        assert click(mut s,"\x1b[<0;$gap;${y}M",w,32) != "\r"
+    }
 }
