@@ -14,6 +14,9 @@ priv struct State {
     cli_limit: u64 = 0,
     before: Boundary = Boundary {}, anchor: Boundary = Boundary {}, paged: bool = false,
     older: Vec<HistoryPage> = [], past_lines: u64 = 0, want_older: bool = false,
+    skills: SkillMenu = SkillMenu {},
+    request_id: str = "", request_raw: str = "", questions: Vec<Question> = [],
+    staged: u64 = 0, answer_rows: Vec<AnswerRow> = [],
     links: Vec<LinkHit> = [],
     full_paint: bool = true, cache_width: u64 = 0, cached: Vec<str> = [],
     usage_open: bool = false, workspace: Vec<Detail> = [], provider_names: Map<str,str> = Map.new<str,str>(),
@@ -106,6 +109,7 @@ priv fn call(mut s: State, move args: Vec<str>) -> Option<str> needs { std.sys.P
 }
 
 priv fn open_thread(mut s: State, index: u64) needs { std.sys.Process, std.sys.Stdio } {
+    s.skills.open = false
     s.cli_limit = 0
     s.before = Boundary {}
     s.anchor = Boundary {}
@@ -113,6 +117,7 @@ priv fn open_thread(mut s: State, index: u64) needs { std.sys.Process, std.sys.S
     s.want_older = false
     s.older.clear()
     s.past_lines = 0
+    clear_request(mut s)
     s.task = ""
     s.tag = ""
     s.connected = false
@@ -194,6 +199,7 @@ priv fn draft(s: State) -> str {
 }
 
 priv fn edit(mut s: State, move value: str) {
+    s.staged = 0
     if s.selected < s.threads.len() { s.threads[s.selected].draft = move value }
     else { s.fresh = move value }
 }

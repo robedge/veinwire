@@ -40,9 +40,12 @@ priv fn query(thread: str, previous: str, cursor: Boundary = Boundary {}, full: 
         sql.push("ORDER BY updated_at DESC,ordinal DESC LIMIT 1), ")
         sql.push("pending AS (SELECT * FROM foreground UNION ALL SELECT coalesce(b.label,'Background task') AS label,'Waiting' AS status,cast(max(0,(julianday('now')-julianday(json_extract(i.payload_json,'$.startedAt')))*86400) AS integer) AS elapsed FROM background b LEFT JOIN orchestration_v2_projection_turn_items i ON i.turn_item_id=b.item LIMIT 1), ")
     } else { sql.push("pending AS (SELECT NULL AS status,NULL AS label,NULL AS elapsed WHERE 0), ") }
+    if full && !older {
+        sql.push("request AS (SELECT turn_item_id AS id, json_extract(payload_json,'$.questions') || '' AS questions FROM orchestration_v2_projection_turn_items WHERE thread_id='$id' AND type='user_input_request' AND status IN ('waiting','pending','running') AND run_id=(SELECT run_id FROM latest) ORDER BY ordinal DESC LIMIT 1), ")
+    } else { sql.push("request AS (SELECT NULL AS id,NULL AS questions WHERE 0), ") }
     sql.push("edge AS (SELECT at,seq FROM page ORDER BY at DESC,seq DESC LIMIT 1 OFFSET $PAGE) ")
     sql.push("SELECT json_object('status',phase,'writing',writing,'tag',tag,'task',(SELECT CASE status WHEN 'completed' THEN 'Done' WHEN 'running' THEN 'Running' ELSE status END || ' · ' || label FROM pending),'seconds',(SELECT elapsed FROM pending), ")
-    sql.push("'before',(SELECT cast(at AS text) FROM edge),'seq',(SELECT seq FROM edge),")
+    sql.push("'requestId',(SELECT id FROM request),'questions',(SELECT questions FROM request),'before',(SELECT cast(at AS text) FROM edge),'seq',(SELECT seq FROM edge),")
     let take = if limit.is_empty() { "" } else { "LIMIT $PAGE" }
     sql.push("'messages',json(CASE WHEN tag='$stamp' THEN '[]' ELSE (SELECT json_group_array(json_object('role',role,'runId',run_id,'text',coalesce(body,''))) FROM (SELECT * FROM (SELECT * FROM page ORDER BY at DESC,seq DESC $take) ORDER BY at,seq)) END)) ")
     sql.push("FROM version WHERE EXISTS (SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id='$id'); ")

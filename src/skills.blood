@@ -1,0 +1,160 @@
+namespace pulse
+
+priv struct Skill { name: str, source: str, search: str }
+priv struct SkillMenu {
+    open: bool = false, at: u64 = 0, all: Vec<Skill> = [], matches: Vec<u64> = []
+}
+
+priv fn fold_skill(value: str) -> str {
+    let result = ""
+    for c in value.chars() {
+        if c>=65 && c<=90 { result.push_char(std.text.Char(c+32)) }
+        else { result.push_char(c) }
+    }
+    result
+}
+
+priv fn skill_catalog(raw: str) -> Vec<Skill> {
+    let skills: Vec<Skill> = []
+    let seen: Vec<str> = []
+    for line in raw.lines() {
+        let fields = line.split("\t")
+        if fields.len()!=2 { continue }
+        let name = clean(fields[1])
+        if name.is_empty() || name.contains(" ") || name!=fields[1] { continue }
+        let search = fold_skill(name)
+        if seen.contains(search) { continue }
+        seen.push(search.clone())
+        skills.push(Skill { name, source: clean(fields[0]), search })
+    }
+    skills
+}
+
+priv fn discover_skills(s: State) -> Vec<Skill> needs { std.sys.Process } {
+    if s.demo { return skill_catalog("Project\treview-code\nProject\treview-tests\nUser\tsummarize\nUser\twrite-docs") }
+    let project = s.destination.replace("'","''")
+    let id = if s.selected<s.threads.len() { s.threads[s.selected].id.replace("'","''") } else { "" }
+    let provider = if s.selected<s.threads.len() { s.threads[s.selected].provider.clone() } else { s.new_provider.clone() }
+    let sql = "SELECT coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root) FROM projection_projects p LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id='$id' WHERE p.project_id='$project';"
+    let path = (db_read(s,sql) ?? "").trim()
+    let cmd = std.sys.command("/bin/zsh")
+    // Enumerate paths without executing project files or interpolating draft text.
+    cmd.args = ["-f","-c","""
+        typeset -a providers
+        case "$$1" in
+          claudeAgent*) providers=(.claude) ;;
+          codex*) providers=(.codex) ;;
+          cursor*) providers=(.cursor) ;;
+          *) providers=(.claude .codex .cursor) ;;
+        esac
+        function pulse_skills {
+          local location="$$1" base="$$2" folder file
+          [[ -d "$$base" && "$$base" == /* ]] || return
+          for folder in $$providers .agents; do
+            for file in "$$base/$$folder/skills"/*/SKILL.md(N); do
+              [[ -f "$$file" ]] && printf '%s\\t%s\\n' "$$location" "$$file:h:t"
+            done
+          done
+        }
+        pulse_skills Project "$$2"
+        pulse_skills User "$$HOME"
+        exit 0
+        ""","pulse-skills",provider,path]
+    cmd.timeout_ns = 1500000000
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => { return [] },
+        std.sys.IoError { .. } => { return [] }
+    }
+    skill_catalog(result.stdout)
+}
+
+priv fn filter_skills(mut s: State) {
+    let text = draft(s)
+    if !s.composing || !text.starts_with("/") || text.contains(" ") || text.contains("\n") || text[1..].contains("/") || s.cursor!=text.len() {
+        s.skills.open = false
+        return
+    }
+    let query = fold_skill(text[1..])
+    s.skills.at = 0
+    s.skills.matches.clear()
+    for pass in 0..2 {
+        for i in 0..s.skills.all.len() {
+            let key = s.skills.all[i].search
+            if key.contains(query) && key.starts_with(query)==(pass==0) { s.skills.matches.push(i) }
+        }
+    }
+}
+
+priv fn skill_slots(d: Layout) -> u64 { smaller(7,d.feed-1) }
+
+priv fn skill_view(s: State,d: Layout) -> Vec<str> {
+    let lines: Vec<str> = []
+    let count = s.skills.matches.len()
+    let first = s.skills.at/skill_slots(d)*skill_slots(d)
+    let pos = if count==0 { 0 } else { s.skills.at+1 }
+    lines.push("$ROSE\x1b[1mSkills  $MUTED$pos / $count")
+    if count==0 { lines.push("$MUTED  No matches · Esc to keep typing") }
+    for i in first..smaller(count,first+skill_slots(d)) {
+        let skill = s.skills.all[s.skills.matches[i]]
+        let label = clip_label("/${skill.name}",message_width(d)-11)
+        let head = if i==s.skills.at { "$ACTIVE$ROSE› " } else { "$INK$LIGHT  " }
+        lines.push("$head$label $MUTED${fit(skill.source,8)}$INK")
+    }
+    lines
+}
+
+priv fn skill_key(mut s: State,key: str,d: Layout) -> bool {
+    let count = s.skills.matches.len()
+    if key=="\x1b" { s.skills.open = false; return true }
+    if key=="\x1b[A" || key.starts_with("\x1b[<64;") { s.skills.at = s.skills.at.saturating_sub(1); return true }
+    if key=="\x1b[B" || key.starts_with("\x1b[<65;") {
+        if s.skills.at+1<count { s.skills.at += 1 }
+        return true
+    }
+    if key.starts_with("\x1b[<0;") && key.ends_with("M") {
+        let fields = key[3..key.len()-1].clone().split(";")
+        if fields.len()!=3 { return true }
+        let x = std.num.parse_u64(fields[1]) ?? 0
+        let y = std.num.parse_u64(fields[2]) ?? 0
+        let first = s.skills.at/skill_slots(d)*skill_slots(d)
+        let end = d.head+d.feed
+        let top = end-smaller(count-first,skill_slots(d))
+        let edge = d.left+d.center-d.margin
+        let insert = y==model_row(d) && x>edge-10 && x<=edge-2
+        if !insert {
+            if x<=d.left || x>d.left+d.center || y<=top || y>end { s.skills.open = false; return false }
+            s.skills.at = first+y-top-1
+        }
+    } else if key!="\t" && key!="\r" {
+        if key.starts_with("\x1b[<") { return true }
+        if key=="\x10" || key=="\x0e" || key=="\x1b[200~" { s.skills.open = false }
+        return false
+    }
+    if count>0 {
+        let name = s.skills.all[s.skills.matches[s.skills.at]].name.clone()
+        edit(mut s,"/$name ")
+        s.cursor = name.len()+2
+        s.skills.open = false
+    }
+    true
+}
+
+test "slash suggestions filter and insert without sending" {
+    let s = demo()
+    provide { std.sys.Host } {
+        let n = s.threads[0].history.len()
+        assert consume(mut s,"/REV",152,42)
+        assert s.skills.open && s.skills.matches.len()==2
+        assert frame(mut s,152,42).contains("/review-code")
+        assert consume(mut s,"\x1b[B\r",152,42)
+        assert !s.skills.open && draft(s)=="/review-tests " && s.threads[0].history.len()==n
+        assert consume(mut s,"\x15/docs\x1b[<0;47;32M",152,42)
+        assert draft(s)=="/write-docs "
+        assert consume(mut s,"\x15/xyz\r",152,42)
+        assert s.skills.open && s.skills.matches.is_empty() && draft(s)=="/xyz"
+        assert consume(mut s,"\x1b",152,42)
+        assert !s.skills.open && draft(s)=="/xyz"
+        assert consume(mut s,"\x15\x1b[200~/test\x1b[201~",152,42)
+        assert !s.skills.open && draft(s)=="/test"
+    }
+}

@@ -11,7 +11,16 @@ priv fn update_live(mut s: State, raw: str, width: u64) -> bool fails { std.json
     let mins = elapsed / 60
     let secs = elapsed % 60
     let task = if label.is_empty() { "" } else { "$label  $mins m $secs s" }
-    let task_changed = task != s.task
+    let request = root.opt_str("requestId")? ?? ""
+    let raw_questions = root.opt_str("questions")? ?? ""
+    let changed = request!=s.request_id || raw_questions!=s.request_raw
+    if changed {
+        clear_request(mut s)
+        s.questions = questions(raw_questions) ?? []
+        s.request_id = request.clone()
+        s.request_raw = raw_questions.clone()
+    }
+    let task_changed = changed || task != s.task
     s.task = task.clone()
     if tag == s.tag && s.connected { return task_changed }
     let status = clean(root.field("status")?.as_str()?)
@@ -55,6 +64,7 @@ priv fn follow(mut s: State, width: u64) -> bool needs { std.sys.Process } {
 
 priv fn offline(mut s: State) -> bool {
     let changed = s.connected || !s.tag.is_empty()
+    clear_request(mut s)
     s.connected = false
     s.tag = ""
     changed

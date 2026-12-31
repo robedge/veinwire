@@ -54,6 +54,9 @@ priv fn click(mut s: State, key: str, w: u64, h: u64) -> str {
         }
         return ""
     }
+    for hit in s.answer_rows {
+        if hit.line == y && x>l+d.margin && x<=edge-d.margin { return "answer:${hit.index}" }
+    }
     for hit in s.links {
         if y == hit.row && x >= hit.start && x < hit.end { return "link:${hit.url}" }
     }
@@ -72,6 +75,12 @@ priv fn handle(mut s: State, key: str, w: u64, h: u64) needs { std.sys.Process, 
     if s.picker { pick_key(mut s, key, w, h); return }
     if key == "\x1b[201~" { s.pasting = false; return }
     if w < 64 || h < 14 { return }
+    if !s.pasting && s.skills.open && skill_key(mut s,key,layout(s,w,h)) { return }
+    if !s.pasting && key=="/" && draft(s).is_empty() && !s.grouping {
+        if !s.composing { compose(mut s) }
+        s.skills.all = discover_skills(s)
+        s.skills.open = true
+    }
     if key == "\x1b[200~" {
         if !s.composing { compose(mut s) }
         s.pasting = true
@@ -82,6 +91,14 @@ priv fn handle(mut s: State, key: str, w: u64, h: u64) needs { std.sys.Process, 
         else { key.clone() }
     if k.is_empty() { return }
     if !s.pasting {
+        if key.starts_with("\x1b[<") && k.starts_with("answer:") {
+            stage_answer(mut s,std.num.parse_u64(k[7..]) ?? 99)
+            return
+        }
+        if !s.composing && can_choose(s) && k.len()==1 && k.byte(0)>=49 && k.byte(0)<=57 {
+            stage_answer(mut s,k.byte(0).to_u64()-49)
+            return
+        }
         if k == "\x10" || (!s.composing && k == "m") { s.pick = 0
             let current = if s.selected < s.threads.len() { s.threads[s.selected].model.clone() } else { s.new_model.clone() }
             let driver = if s.selected < s.threads.len() { s.threads[s.selected].provider.clone() } else { s.new_provider.clone() }
@@ -205,6 +222,7 @@ priv fn consume(mut s: State, data: str, w: u64, h: u64) -> bool needs { std.sys
         let key = if s.pasting { raw.clone() } else { normalize(raw) }
         if !s.pasting && (key == "\x11" || key == "\x03" || (!s.grouping && !s.picker && !s.composing && key == "q")) { return false }
         handle(mut s, key, w, h)
+        if s.skills.open && !key.starts_with("\x1b[<") && key!="\x1b[A" && key!="\x1b[B" { filter_skills(mut s) }
         at = end
     }
     true

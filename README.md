@@ -45,6 +45,16 @@ Click the model name or press **Ctrl-P**. Select an enabled provider and model. 
 
 **Enter** sends. **Shift-Enter** adds a line in terminals that report modified Enter via CSI u or modifyOtherKeys. **Ctrl-J** also adds a line. If your terminal sends a plain Enter for Shift-Enter, use Ctrl-J to avoid submitting early. Multiline bracketed paste stays in the draft. Esc returns to browsing. Ctrl-U clears the draft, Ctrl-A/E jump to its ends, and Left/Right move by grapheme. Drafts are in memory only.
 
+### Skills
+
+Start an empty draft with **/** to browse skills. Keep typing to narrow the list. Matches at the start of a name come first. Use the arrow keys and **Tab** or **Enter**, or click a result. Pulse inserts the slash command with a trailing space. Add arguments and press **Enter** to send. **Esc** dismisses suggestions and keeps the text.
+
+Pulse looks for `SKILL.md` in the project or worktree and your home directory under `.agents/skills` and the selected provider’s `.claude/skills`, `.codex/skills` or `.cursor/skills`. Project names take priority over duplicates. Suggestions use directory names. Providers decide how to interpret the submitted text. Remote and plugin-only skills may be missing.
+
+### Answer a question
+
+A pending T3 input request appears below the conversation. For a single-choice question, click an option label or press its number (1–9) while browsing to put the answer in the composer. Review any supplied preview and press **Enter** to send. You can also press **i** to type an answer. For multiple questions or multiple selections, type your response or use T3 Desktop for its structured controls.
+
 ## Browse
 
 | Key | Action |

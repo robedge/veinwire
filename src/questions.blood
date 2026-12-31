@@ -1,0 +1,109 @@
+namespace pulse
+
+priv struct Answer { label: str, detail: str, preview: str }
+priv struct Question { text: str, multiple: bool, answers: Vec<Answer> }
+@derive(Copy)
+priv struct AnswerRow { line: u64, index: u64 }
+
+priv fn questions(raw: str) -> Vec<Question> fails { std.json.Bad } {
+    let result: Vec<Question> = []
+    if raw.is_empty() { return result }
+    let items = std.json.Cursor.new(raw)
+    while items.next_elem()? is .Some(item) {
+        let answers: Vec<Answer> = []
+        if item.opt_field("options")? is .Some(list) {
+            let opts = list
+            while opts.next_elem()? is .Some(option) {
+                let label = clean(option.str_or("label","")?).replace("\n"," ")
+                if !label.is_empty() {
+                    answers.push(Answer { label, detail: clean(option.opt_str("description")? ?? ""), preview: clean(option.opt_str("preview")? ?? "") })
+                }
+            }
+        }
+        result.push(Question { text: clean(item.str_or("question","")?), multiple: item.bool_or("multiSelect",false)?, answers: move answers })
+    }
+    result
+}
+
+priv fn can_choose(s: State) -> bool {
+    s.questions.len()==1 && !s.questions[0].multiple && !s.questions[0].answers.is_empty()
+}
+
+priv fn question_lines(s: State,width: u64,mut rows: Vec<AnswerRow>) -> Vec<str> {
+    let lines: Vec<str> = []
+    if s.questions.is_empty() { return lines }
+    lines.push("$ROSE\x1b[1m◆ Input requested")
+    for q in s.questions {
+        markdown(mut lines,q.text,width)
+        for i in 0..q.answers.len() {
+            let opt = q.answers[i]
+            let key = if can_choose(s) { "[${i+1}] " } else { "• " }
+            let margin = key.str_width()
+            let indent = " ".repeat(margin)
+            let first = true
+            for row in wrap_md(opt.label,width-margin,"$LIGHT\x1b[1m",true) {
+                if can_choose(s) { rows.push(AnswerRow { line: lines.len(), index: i }) }
+                let pad = if first { key } else { indent }
+                lines.push("$ROSE$pad${row.value}")
+                first = false
+            }
+            if opt.detail.is_empty() { continue }
+            for row in wrap_md(opt.detail.replace("\n"," "),width-margin,MUTED,false) {
+                lines.push("${indent}${row.value}")
+            }
+        }
+        lines.push("")
+    }
+    if can_choose(s) && s.staged > 0 && s.staged <= s.questions[0].answers.len() {
+        let option = s.questions[0].answers[s.staged-1]
+        if !option.preview.is_empty() {
+            lines.push("$ROSE\x1b[1mPreview · ${option.label}")
+            markdown(mut lines,option.preview,width)
+        }
+    }
+    lines
+}
+
+priv fn stage_answer(mut s: State,index: u64) {
+    if !can_choose(s) || index>=s.questions[0].answers.len() { return }
+    let text = draft(s)
+    if !text.is_empty() && (s.staged==0 || text!=s.questions[0].answers[s.staged-1].label) {
+        s.notice = "Draft kept · clear it first to choose an option"
+        return
+    }
+    let answer = s.questions[0].answers[index].label.clone()
+    edit(mut s,move answer)
+    s.staged = index+1
+    s.scroll = 0
+    compose(mut s)
+}
+
+priv fn clear_request(mut s: State) {
+    if s.staged>0 && can_choose(s) && s.selected<s.threads.len() && draft(s)==s.questions[0].answers[s.staged-1].label {
+        edit(mut s,"")
+        s.cursor = 0
+        s.composing = false
+    }
+    s.staged = 0
+    s.questions.clear()
+    s.answer_rows.clear()
+    s.request_id = ""
+    s.request_raw = ""
+}
+
+test "question-only updates appear and clear even with an unchanged transcript" {
+    let s = demo()
+    s.tag = "same"
+    s.connected = true
+    let raw = "{\"tag\":\"same\",\"requestId\":\"a\",\"questions\":\"[{\\\"question\\\":\\\"Which color?\\\",\\\"options\\\":[{\\\"label\\\":\\\"Orange\\\",\\\"description\\\":\\\"Warm\\\"},{\\\"label\\\":\\\"Blue\\\"}]}]\"}"
+    assert update_live(mut s,raw,70)?
+    let screen = frame(mut s,152,42)
+    assert screen.contains("Which color?") && screen.contains("Orange") && screen.contains("Warm")
+    provide { std.sys.Host } {
+        assert consume(mut s,"2",152,42)
+        assert draft(s)=="Blue" && s.composing
+    }
+    assert update_live(mut s,"{\"tag\":\"same\"}",70)?
+    assert s.questions.is_empty() && draft(s).is_empty()
+    assert !frame(mut s,152,42).contains("Which color?")
+}

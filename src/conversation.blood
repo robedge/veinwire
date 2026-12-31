@@ -37,10 +37,17 @@ priv fn compose_border(mut pane: Pane,d: Layout,top: bool,color: u32) {
 priv fn footer(s: State,d: Layout,mut page: Surface) {
     let i = s.selected
     let count = s.threads.len()
-    let hint = if s.grouping { "New group name  ·  Enter to save" }
+    let hint = if s.skills.open { "↑↓ Browse · Tab/Enter insert · Esc close" }
+        else if s.grouping { "New group name  ·  Enter to save" }
         else if s.picker { "" }
         else if !s.notice.is_empty() { s.notice.clone() }
         else if !s.connected && !s.demo && i < count { "Live feed unavailable · retrying" }
+        else if !s.questions.is_empty() {
+            if s.scroll>0 { "Input requested · End to view" }
+            else if s.composing { "Review your answer · Enter to send" }
+            else if can_choose(s) { "Number or click to draft · i to type" }
+            else { "Input requested · i to type your answer" }
+        }
         else if !s.task.is_empty() { s.task.clone() }
         else if s.scroll > 0 { "↑  ${s.scroll} lines above latest    End  Jump to latest" }
         else if i < count && active(s.threads[i].status) { "●  Following agent output" }
@@ -81,7 +88,7 @@ priv fn footer(s: State,d: Layout,mut page: Surface) {
     for j in 0..d.editor {
         let line = Band { bg: BASE }
         let empty = draft_text.is_empty() && !focus && j == 0
-        let value = if empty { "Write a message…" } else if top+j < parts.len() { parts[top+j].clone() } else { "" }
+        let value = if empty { if !s.questions.is_empty() { "Type an answer…" } else { "Write a message…" } } else if top+j < parts.len() { parts[top+j].clone() } else { "" }
         add(mut line,"$pad│",stroke)
         add(mut line,if j == 0 { " › " } else { "   " },CORAL,true,FIELD)
         add(mut line,fit(value,width+2),if empty { SUBTLE } else { WHITE },false,FIELD)
@@ -101,12 +108,12 @@ priv fn footer(s: State,d: Layout,mut page: Surface) {
     let size = if tag.str_width()+8 < budget { tag.str_width() } else { 0 }
     add(mut line,clip_label(label,budget-size),SOFT,false,FIELD)
     if size>0 { add(mut line,tag,PINK,true,FIELD) }
-    add(mut line," Send ↵ ",if draft_text.is_empty() { SOFT } else { BASE },true,if draft_text.is_empty() { EDGE } else { BLOOD })
+    add(mut line,if s.skills.open { " Pick ↵ " } else { " Send ↵ " },if draft_text.is_empty() { SOFT } else { BASE },true,if draft_text.is_empty() { EDGE } else { BLOOD })
     add(mut line,"  ",TEXT,false,FIELD)
     add(mut line,"│",stroke)
     page.center.bands.push(move line)
     if d.tail>6 { compose_border(mut page.center,d,false,stroke) }
-    let keys = if !s.menu.is_empty() { "↑↓ Choose    Enter Apply    Esc Cancel" } else if s.picker {
+    let keys = if s.skills.open { "↑↓ Select    Tab Insert    Esc Dismiss" } else if !s.menu.is_empty() { "↑↓ Choose    Enter Apply    Esc Cancel" } else if s.picker {
             if s.picking_effort { "↑↓ Choose    Enter Apply    Esc Back" }
             else { "↑↓ Choose    Enter Select    Esc Cancel" }
         } else if s.grouping { "Enter  Apply     Esc  Cancel" }
@@ -135,14 +142,27 @@ priv fn surface(mut s: State,d: Layout) -> Surface {
     }
     if !s.picker && !s.older.is_empty() && s.older[0].width != width { resize_history(mut s,width) }
     let past = if s.picker { 0 } else { s.past_lines }
-    let total = past+s.cached.len()
+    let options: Vec<AnswerRow> = []
+    let prompts = if s.picker { [] } else { question_lines(s,width,mut options) }
+    let normal = past+s.cached.len()
+    let total = normal+prompts.len()
     let max = total.saturating_sub(d.feed)
     if !s.picker && s.scroll > max { s.scroll = max }
     let start = if s.picker { 0 } else { max-s.scroll }
     s.links.clear()
+    s.answer_rows.clear()
+    let menu = if s.skills.open { skill_view(s,d) } else { [] }
     for j in 0..d.feed {
+        if j>=d.feed-menu.len() { page.center.bands.push(rich_line(menu[j+menu.len()-d.feed],d.margin)); continue }
         if j+start<total {
-            let band = rich_line(history_line(s,j+start,past),d.margin)
+            let line = if j+start<normal { history_line(s,j+start,past) } else {
+                let offset = j+start-normal
+                for opt in options {
+                    if opt.line==offset { s.answer_rows.push(AnswerRow { line: d.head+j+1, index: opt.index }) }
+                }
+                prompts[offset].clone()
+            }
+            let band = rich_line(line,d.margin)
             let x = d.left+1
             for span in band.spans {
                 let end = x+span.value.str_width()
