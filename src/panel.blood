@@ -3,8 +3,11 @@ namespace pulse
 priv struct Detail { text: str, action: str = "" }
 priv fn details(mut s: State) needs { std.sys.Process } {
     let id = s.threads[s.selected].id.replace("'", "''")
-    let sql = "SELECT json_object('project',p.title,'path',coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),'branch',json_extract(t.payload_json,'$.branch'),'prs',json_extract(t.payload_json,'$.pullRequests'),'issues',json_extract(t.payload_json,'$.issues'),'parent',json_extract(t.payload_json,'$.lineage.parentThreadId'),'children',(SELECT json_group_array(thread_id) FROM orchestration_v2_projection_threads WHERE json_extract(payload_json,'$.lineage.parentThreadId')='$id' AND deleted_at IS NULL)) FROM orchestration_v2_projection_threads t JOIN projection_projects p ON t.project_id=p.project_id WHERE t.thread_id='$id';"
-    let .Some(raw) = db_read(s, sql) else { return }
+    let sql = "SELECT json_object('project',p.title,'path',coalesce(nullif(json_extract(t.payload_json,'$.worktreePath'),''),p.workspace_root),'branch',json_extract(t.payload_json,'$.branch'),'prs',json_extract(t.payload_json,'$.pullRequests'),'issues',json_extract(t.payload_json,'$.issues'),'parent',json_extract(t.payload_json,'$.lineage.parentThreadId'),'chats',(SELECT json_group_array(json_object('id',thread_id,'title',title)) FROM (SELECT thread_id,title FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL AND json_extract(payload_json,'$.lineage.parentThreadId')='$id' AND json_extract(payload_json,'$.lineage.sideChat')=1 AND json_extract(payload_json,'$.settledOverride') IS NOT 'settled' ORDER BY updated_at DESC))) FROM orchestration_v2_projection_threads t JOIN projection_projects p ON t.project_id=p.project_id WHERE t.thread_id='$id';"
+    let agents = "(SELECT json_group_array(json_object('title',json_extract(payload_json,'$.title'),'progress',substr(json_extract(payload_json,'$.progress'),1,100),'model',json_extract(payload_json,'$.model'))) FROM orchestration_v2_projection_subagents WHERE thread_id='$id' AND status='running' AND completed_at IS NULL)"
+    let raw = db_read(s,sql.replace("'chats',","'agents',$agents,'chats',")) ?? (db_read(s,sql) ?? "")
+    if raw.is_empty() || raw == s.panel_stamp { return }
+    s.panel_stamp = raw.clone()
     s.info = parse_info(s, raw) ?? []
 }
 priv fn parse_info(s: State, raw: str) -> Vec<Detail> fails { std.json.Bad } {
@@ -13,6 +16,29 @@ priv fn parse_info(s: State, raw: str) -> Vec<Detail> fails { std.json.Bad } {
     let path = root.str_or("path","")?
     let branch = clean(root.opt_str("branch")? ?? "Local workspace")
     let rows: Vec<Detail> = [Detail { text: "◈ $project" }, Detail { text: "↗ Open in Cursor", action: "cursor:$path" }, Detail { text: "  $branch" }]
+    if root.opt_field("agents")? is .Some(list) {
+        let agents = list
+        let first = true
+        while agents.next_elem()? is .Some(agent) {
+            if first { rows.push(Detail { text: "─ Running subagents" }); first = false }
+            let title = clean((agent.opt_str("title") ?? .None) ?? "Subagent")
+            let progress = clean((agent.opt_str("progress") ?? .None) ?? "")
+            let model = clean((agent.opt_str("model") ?? .None) ?? "")
+            rows.push(Detail { text: "● $title" })
+            let label = if progress.is_empty() { model.clone() } else { progress.clone() }
+            if !label.is_empty() { rows.push(Detail { text: "  $label" }) }
+        }
+    }
+    rows.push(Detail { text: "─ Side chats" })
+    rows.push(Detail { text: "+ New side chat   [v]", action: "side:" })
+    if root.opt_field("chats")? is .Some(list) {
+        let chats = list
+        while chats.next_elem()? is .Some(chat) {
+            let id = chat.field("id")?.as_str()?
+            let title = clean(chat.opt_str("title")? ?? "Side chat")
+            rows.push(Detail { text: "↳ $title", action: "side:$id" })
+        }
+    }
     if root.opt_field("prs")? is .Some(raw_prs) { let prs = raw_prs;
         let first = true
         while prs.next_elem()? is .Some(pr) {
@@ -44,19 +70,6 @@ priv fn parse_info(s: State, raw: str) -> Vec<Detail> fails { std.json.Bad } {
         }
     }
     if mut_count == 0 { rows.push(Detail { text: "Root thread" }) }
-    rows.push(Detail { text: "─ Side chats" })
-    let children = root.field("children")?
-    let count: u64 = 0
-    while children.next_elem()? is .Some(child) {
-        let id = child.as_str()?
-        for j in 0..s.threads.len() {
-            if s.threads[j].id == id {
-                rows.push(Detail { text: "↳ ${s.threads[j].title}", action: "select:$j" })
-                count += 1
-            }
-        }
-    }
-    if count == 0 { rows.push(Detail { text: "None" }) }
     rows
 }
 
@@ -74,17 +87,28 @@ priv fn detail_action(mut s: State, y: u64) needs { std.sys.Process, std.sys.Std
         if ix < s.threads.len() { open_thread(mut s, ix) }
         return
     }
+    if action.starts_with("side:") { open_side(mut s,action[5..].clone(),""); return }
     if s.demo { return }
+    if action.starts_with("cursor:") && !action.starts_with("cursor:/") { s.notice = "No local workspace path for Cursor"; return }
     let editor = action.starts_with("cursor:/")
     if !editor && !action.starts_with("https://") { return }
     launch_target(mut s,action,editor)
 }
 
 priv fn launch_target(mut s: State, action: str, editor: bool) needs { std.sys.Process } {
-    let cmd = std.sys.command(if editor { "cursor" } else { "/usr/bin/open" })
-    cmd.args = if editor { [action[7..].clone()] } else { [action.clone()] }
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args = if editor { ["-a","/Applications/Cursor.app",action[7..].clone()] } else { [action.clone()] }
     cmd.timeout_ns = 4000000000
-    let _ = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } => { s.notice = "Could not open link"; return }, std.sys.Nonzero { .. } => { s.notice = "Could not open link"; return } }
+    s.notice = if editor { "Could not open workspace in Cursor" } else { "Could not open link" }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => { return },
+        std.sys.Nonzero { output: failed } => {
+            let error = clean(failed.stderr.trim())
+            if !error.is_empty() { s.notice = error.clone() }
+            return
+        }
+    }
+    s.notice = if editor { "Opened workspace in Cursor" } else { "" }
 }
 
 priv fn meter(name: str, value: u64) -> str {
@@ -121,4 +145,13 @@ priv fn quotas(raw: str) -> Vec<Detail> fails { std.json.Bad } {
         }
     }
     rows
+}
+
+test "workspace rows route editor and side chat clicks separately" {
+    let s=demo()
+    s.info=parse_info(s,"{\"path\":\"/tmp/My Project\",\"agents\":[{\"title\":\"Review\",\"progress\":\"Testing\"}],\"chats\":[{\"id\":\"b\",\"title\":\"Follow up\"}]}") ?? []
+    assert s.info[1].action=="cursor:/tmp/My Project"
+    assert s.info[4].text=="● Review" && s.info[5].text=="  Testing"
+    assert s.info[8].action=="side:b"
+    assert click(mut s,"\x1b[<0;133;6M",152,42)=="detail:4"
 }

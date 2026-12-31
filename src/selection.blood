@@ -1,0 +1,125 @@
+namespace pulse
+
+priv struct Mark {
+    drag: bool = false, a: u64 = 0, b: u64 = 0, text: str = "", url: str = ""
+}
+
+priv fn cell_byte(row:str,cell:u64,round_up:bool) -> u64 {
+    let col:u64=0
+    let at:u64=0
+    while at<row.len() && col<cell {
+        let end=row.next_grapheme(at)
+        col+=row[at..end].str_width()
+        if col>cell && !round_up { break }
+        at=end
+    }
+    at
+}
+
+priv fn range_in(row:str,m:Mark,j:u64,width:u64) -> (u64,u64) {
+    let lo=smaller(m.a,m.b)
+    let hi=if m.a>m.b { m.a } else { m.b }
+    if lo==hi || j<lo/width || j>hi/width { return (0,0) }
+    let from=if j==lo/width { cell_byte(row,lo%width,false) } else { 0 }
+    let end=if j==hi/width { cell_byte(row,hi%width+1,true) } else { row.len() }
+    (from,end)
+}
+
+priv fn capture_line(mut s:State,mut band:Band,d:Layout,j:u64) {
+    let row=""
+    for i in 1..band.spans.len() { row.push(band.spans[i].value) }
+    let (a,b)=range_in(row,s.mark,j,message_width(d))
+    if a<b {
+        band.spans.clear()
+        add(mut band," ".repeat(d.margin),TEXT)
+        add(mut band,row[0..a].clone(),TEXT)
+        add(mut band,row[a..b].clone(),WHITE,false,0x73334a)
+        add(mut band,row[b..].clone(),TEXT)
+    }
+    s.visible.push(row.clone())
+}
+
+priv fn copy_selection(mut s:State) needs { std.sys.Process } {
+    let cmd=std.sys.command("/bin/sh")
+    cmd.args=["-c","printf '%s' \"$$1\" | /usr/bin/pbcopy","pulse-copy",s.mark.text.clone()]
+    cmd.timeout_ns=3000000000
+    s.mark=Mark {}
+    s.notice="Could not copy selection"
+    let _=std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => { return },
+        std.sys.IoError { .. } => { return }
+    }
+    s.notice="Copied to clipboard"
+}
+
+priv fn selection_key(mut s:State,key:str,d:Layout) -> bool needs { std.sys.Process } {
+    let width=message_width(d)
+    let k=key.clone()
+    if key.starts_with("\x1b[<") {
+        let parts=key[3..key.len()-1].clone().split(";")
+        if parts.len()!=3 { return false }
+        let x=std.num.parse_u64(parts[1]) ?? 0
+        let y=std.num.parse_u64(parts[2]) ?? 0
+        let col=x.saturating_sub(d.left+d.margin+1)
+        let row=y.saturating_sub(d.head+1)
+        let index=smaller(row,d.feed-1)*width+smaller(col,width-1)
+        let down=parts[0]=="0" && key.ends_with("M")
+        if s.mark.drag && (parts[0]=="32" || key.ends_with("m")) {
+            s.mark.b=index
+            s.mark.drag=key.ends_with("M")
+            let text=""
+            for j in 0..s.visible.len() {
+                if j<smaller(s.mark.a,s.mark.b)/width || j>s.mark.a/width && j>s.mark.b/width { continue }
+                let (a,b)=range_in(s.visible[j],s.mark,j,width)
+                if j>smaller(s.mark.a,s.mark.b)/width { text.push("\n") }
+                text.push(s.visible[j][a..b])
+            }
+            s.mark.text=if text.trim().is_empty() { "" } else { text.clone() }
+            if !s.mark.drag && index==s.mark.a && !s.mark.url.is_empty() && !s.demo {
+                let url=s.mark.url.clone()
+                launch_target(mut s,url,false)
+            }
+            return true
+        }
+        if down && x>d.left+d.margin && col<width {
+            if y==d.h-d.tail+1 && !s.mark.text.is_empty() {
+                k=if col<9 { "c" } else if col>=11 && col<24 { "v" } else { "\x1b" }
+            } else if y>d.head && row<s.visible.len() {
+                for hit in s.answer_rows { if hit.line==y { return false } }
+                s.mark=Mark { drag:true,a:index,b:index }
+                for hit in s.links {
+                    if hit.row==y && x>=hit.start && x<hit.end { s.mark.url=hit.url.clone() }
+                }
+                return true
+            }
+        }
+        if !down && parts[0]!="64" && parts[0]!="65" { return false }
+    }
+    if k=="v" && (!s.composing || !s.mark.text.is_empty()) {
+        let quote=s.mark.text.clone()
+        open_side(mut s,"",quote)
+        return true
+    }
+    if !s.mark.text.is_empty() {
+        if k=="c" || k=="\x03" { copy_selection(mut s); return true }
+        s.mark=Mark {}
+        if k=="\x1b" { return true }
+    }
+    false
+}
+
+test "select across lines backwards and quote in side chat without sending" {
+    provide { std.sys.Host } {
+        let s=demo()
+        let _=frame(mut s,152,42)
+        s.visible=["界ab","cdef"]
+        assert consume(mut s,"\x1b[<0;44;6M\x1b[<32;44;5M\x1b[<0;44;5m",152,42)
+        assert s.mark.text=="界ab\ncd"
+        assert consume(mut s,"v",152,42)
+        assert s.side.quote=="界ab\ncd" && s.side.history.is_empty()
+        assert frame(mut s,152,42).contains("Selected text")
+        assert consume(mut s,"why?\r\x1b",152,42)
+        assert !s.side.open && s.threads[0].history.len()==4
+        assert s.side.history[0].body=="> 界ab\n> cd\n\nwhy?"
+    }
+}

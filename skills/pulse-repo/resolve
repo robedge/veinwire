@@ -1,0 +1,31 @@
+#!/bin/zsh -f
+# Read-only. Match an exact branch in the workspace or its immediate children.
+emulate -L zsh
+setopt NO_UNSET
+if (( $# != 2 )); then
+  print -ru2 -- 'Usage: resolve WORKSPACE HEAD_BRANCH'
+  exit 2
+fi
+workspace=${1:A}
+branch=${2#refs/heads/}
+[[ -d "$workspace" && "$branch" != -* ]] && /usr/bin/git check-ref-format "refs/heads/$branch" || exit 2
+typeset -A checkout
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+for repo in "$workspace" "$workspace"/*(N/); do
+  [[ -d "$repo/.git" || -f "$repo/.git" ]] || continue
+  if /usr/bin/git -C "$repo" show-ref --verify --quiet "refs/heads/$branch" ||
+     /usr/bin/git -C "$repo" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+    common=$(/usr/bin/git -C "$repo" rev-parse --path-format=absolute --git-common-dir) || exit 2
+    if [[ -z "${checkout[$common]-}" || "$(/usr/bin/git -C "$repo" symbolic-ref -q HEAD)" == "refs/heads/$branch" ]]; then
+      checkout[$common]="${repo:A}"
+    fi
+  fi
+done
+matches=("${(@v)checkout}")
+if (( $#matches == 1 )); then
+  print -r -- "$matches[1]"
+else
+  print -ru2 -- "Found $#matches repositories with branch $branch. Verify the target from changed paths and the remote."
+  if (( $#matches )); then print -rlu2 -- "$matches[@]"; fi
+  exit 1
+fi

@@ -37,7 +37,7 @@ priv fn compose_border(mut pane: Pane,d: Layout,top: bool,color: u32) {
 priv fn footer(s: State,d: Layout,mut page: Surface) {
     let i = s.selected
     let count = s.threads.len()
-    let hint = if s.skills.open { "↑↓ Browse · Tab/Enter insert · Esc close" }
+    let hint = if !s.mark.text.is_empty() { "[c] Copy   [v] Side chat   Esc Clear" } else if s.skills.open { "↑↓ Browse · Tab/Enter insert · Esc close" }
         else if s.grouping { "New group name  ·  Enter to save" }
         else if s.picker { "" }
         else if !s.notice.is_empty() { s.notice.clone() }
@@ -51,6 +51,7 @@ priv fn footer(s: State,d: Layout,mut page: Surface) {
         else if !s.task.is_empty() { s.task.clone() }
         else if s.scroll > 0 { "↑  ${s.scroll} lines above latest    End  Jump to latest" }
         else if i < count && active(s.threads[i].status) { "●  Following agent output" }
+        else if !s.composing && i<count { "Drag text to copy or start a side chat" }
         else { "" }
     single(mut page.center,hint,if s.task.is_empty() { SOFT } else { GOLD },false,d.margin)
     let focus = (s.composing || s.grouping) && !s.picker
@@ -58,31 +59,11 @@ priv fn footer(s: State,d: Layout,mut page: Surface) {
     if d.tail>6 { compose_border(mut page.center,d,true,stroke) }
     let draft_text = if s.grouping { s.buffer.clone() } else { draft(s) }
     let width = message_width(d)-5
-    let parts: Vec<str> = []
-    let at: u64 = 0
-    let begin: u64 = 0
-    let col: u64 = 0
-    let cy: u64 = 0
-    let cx: u64 = 0
     let cursor = if !s.composing || s.cursor>draft_text.len() { draft_text.len() } else { s.cursor }
-    while at < draft_text.len() {
-        let end = draft_text.next_grapheme(at)
-        let size = draft_text[at..end].str_width()
-        if col+size > width {
-            parts.push(draft_text[begin..at].clone())
-            col = 0
-            begin = at
-        }
-        if at == cursor { cy = parts.len(); cx = col }
-        if draft_text.byte(at) == 10 {
-            parts.push(draft_text[begin..at].clone())
-            begin = end
-            col = 0
-        } else { col += size }
-        at = end
-    }
-    if at == cursor { cy = parts.len(); cx = col }
-    parts.push(draft_text[begin..].clone())
+    let wrapped = draft_rows(draft_text,cursor,width)
+    let cy = wrapped.y
+    let cx = wrapped.x
+    let parts = wrapped.rows
     let top = if cy>=d.editor { cy+1-d.editor } else { 0 }
     let pad = " ".repeat(d.margin-1)
     for j in 0..d.editor {
@@ -135,6 +116,7 @@ priv struct LinkHit { row: u64, start: u64, end: u64, url: str }
 priv fn surface(mut s: State,d: Layout) -> Surface {
     let rows = sidebar(s)
     let shown = nav_slots(mut s,rows,d.nav)
+    s.offset = smaller(s.offset,context_rows(s,d).len().saturating_sub(d.info))
     let page = Surface { left: nav_pane(s,d,rows,shown), center: Pane { width: d.center, bg: BASE }, right: context_pane(s,d) }
     header(s,d,mut page.center)
     let width = message_width(d)
@@ -151,6 +133,7 @@ priv fn surface(mut s: State,d: Layout) -> Surface {
     let max = total.saturating_sub(d.feed)
     if !s.picker && s.scroll > max { s.scroll = max }
     let start = if s.picker { 0 } else { max-s.scroll }
+    s.visible.clear()
     s.links.clear()
     s.answer_rows.clear()
     let menu = if s.skills.open { skill_view(s,d) } else { [] }
@@ -173,11 +156,13 @@ priv fn surface(mut s: State,d: Layout) -> Surface {
                 }
                 x = end
             }
+            capture_line(mut s,mut band,d,j)
             page.center.bands.push(move band)
         }
         else { blank(mut page.center) }
     }
     footer(s,d,mut page)
+    if s.side.open { side_pane(mut s,d,mut page) }
     page
 }
 
@@ -204,4 +189,33 @@ test "effort and send button keep a two-cell gap at every width" {
         assert click(mut s,"\x1b[<0;$start;${y}M",w,32) == "\r"
         assert click(mut s,"\x1b[<0;$gap;${y}M",w,32) != "\r"
     }
+}
+
+priv struct DraftRows { rows: Vec<str>,x:u64,y:u64 }
+priv fn draft_rows(draft_text:str,cursor:u64,width:u64) -> DraftRows {
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    let begin: u64 = 0
+    let col: u64 = 0
+    let cy: u64 = 0
+    let cx: u64 = 0
+    while at < draft_text.len() {
+        let end = draft_text.next_grapheme(at)
+        let size = draft_text[at..end].str_width()
+        if col+size > width {
+            parts.push(draft_text[begin..at].clone())
+            col = 0
+            begin = at
+        }
+        if at == cursor { cy = parts.len(); cx = col }
+        if draft_text.byte(at) == 10 {
+            parts.push(draft_text[begin..at].clone())
+            begin = end
+            col = 0
+        } else { col += size }
+        at = end
+    }
+    if at == cursor { cy = parts.len(); cx = col }
+    parts.push(draft_text[begin..].clone())
+    DraftRows { rows:move parts,x:cx,y:cy }
 }

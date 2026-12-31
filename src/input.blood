@@ -37,7 +37,12 @@ priv fn click(mut s: State, key: str, w: u64, h: u64) -> str {
         if y > d.head && y <= d.head+d.info {
             let rows = context_rows(s,d)
             let j = y-d.head-1+s.offset
-            if j < rows.len() && rows[j] < s.info.len() { let at = rows[j]+3; return "detail:$at" }
+            if j < rows.len() && rows[j] < s.info.len() {
+                let action=s.info[rows[j]].action.clone()
+                if x>=w-3 && action.starts_with("side:") && action.len()>5 { return "close-$action" }
+                let at = rows[j]+3
+                return "detail:$at"
+            }
         }
         return ""
     }
@@ -66,6 +71,10 @@ priv fn click(mut s: State, key: str, w: u64, h: u64) -> str {
 }
 
 priv fn handle(mut s: State, key: str, w: u64, h: u64) needs { std.sys.Process, std.sys.Stdio } {
+    if s.side.open { side_key(mut s,key,w,h); return }
+    if !s.pasting && !s.picker && !s.skills.open && !s.grouping && s.menu.is_empty() && w>=64 && h>=14 {
+        if selection_key(mut s,key,layout(s,w,h)) { return }
+    }
     if !s.menu.is_empty() { if w>=64 && h>=14 { menu_key(mut s,key,layout(s,w,h)) }; return }
     if s.grouping { group_key(mut s, key); return }
     if !s.pasting && !s.composing && !s.picker && key == "g" && s.selected < s.threads.len() {
@@ -110,6 +119,11 @@ priv fn handle(mut s: State, key: str, w: u64, h: u64) needs { std.sys.Process, 
         if key.starts_with("\x1b[<") && k.starts_with("link:") {
             let url = k[5..].clone()
             if web_url(url) && !s.demo { launch_target(mut s,url,false) }
+            return
+        }
+        if key.starts_with("\x1b[<") && k.starts_with("close-side:") {
+            open_side(mut s,k[11..].clone(),"")
+            s.side.closing=true
             return
         }
         if k.starts_with("detail:") { detail_action(mut s, std.num.parse_u64(k[7..]) ?? 0); return }
@@ -183,6 +197,11 @@ priv fn handle(mut s: State, key: str, w: u64, h: u64) needs { std.sys.Process, 
         }
     }
     if !s.composing { return }
+    edit_key(mut s,k)
+}
+
+priv fn edit_key(mut s: State,k: str) {
+    if k.is_empty() { return }
     let d = draft(s)
     let pos = s.cursor
     if k == "\n" || k == "\x1b[13;2u" || k == "\x1b[27;2;13~" || k == "\x1b[13;2~" {
@@ -220,7 +239,7 @@ priv fn consume(mut s: State, data: str, w: u64, h: u64) -> bool needs { std.sys
         }
         let raw = data[at..end].clone()
         let key = if s.pasting { raw.clone() } else { normalize(raw) }
-        if !s.pasting && (key == "\x11" || key == "\x03" || (!s.grouping && !s.picker && !s.composing && key == "q")) { return false }
+        if !s.pasting && (key == "\x11" || key == "\x03" && s.mark.text.is_empty() || (!s.side.open && !s.grouping && !s.picker && !s.composing && key == "q")) { return false }
         handle(mut s, key, w, h)
         if s.skills.open && !key.starts_with("\x1b[<") && key!="\x1b[A" && key!="\x1b[B" { filter_skills(mut s) }
         at = end
@@ -230,7 +249,7 @@ priv fn consume(mut s: State, data: str, w: u64, h: u64) -> bool needs { std.sys
 
 priv fn demo() -> State {
     State { project: "~/dev/orbit", demo: true, info: [
-        Detail { text: "◈ Orbit" }, Detail { text: "↗ Open in Cursor" }, Detail { text: "  perf/search" }, Detail { text: "─ Pull requests" }, Detail { text: "#42   Index updates" }, Detail { text: "─ Lineage" }, Detail { text: "Root thread" }, Detail { text: "─ Side chats" }, Detail { text: "↳ Palette for dark mode", action: "select:1" }
+        Detail { text: "◈ Orbit" }, Detail { text: "↗ Open in Cursor" }, Detail { text: "  perf/search" }, Detail { text: "─ Pull requests" }, Detail { text: "#42   Index updates" }, Detail { text: "─ Lineage" }, Detail { text: "Root thread" }, Detail { text: "─ Running subagents" }, Detail { text: "● Check file watcher" }, Detail { text: "─ Side chats" }, Detail { text: "+ New side chat   [v]",action: "side:" }, Detail { text: "↳ Palette for dark mode", action: "side:b" }
     ], threads: [
         Thread { id: "a", title: "Tune the search index", status: "completed", model: "project model", project_name: "Orbit", history: [
             Message { role: "user", body: "Why does search slow down after the first keystroke?" },

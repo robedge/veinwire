@@ -77,6 +77,20 @@ Click a thread or group to open it. Wheel over the sidebar to navigate, over the
 
 Live actions update T3. Demo actions are temporary. Settling uses the T3 CLI. Group changes require Thread groups enabled and T3 Code (Nightly) installed in /Applications. The bundled group.cjs helper uses that app’s Node runtime and T3 protocol v2 on loopback. It requests a one-minute orchestration session for each change and attempts to revoke it immediately afterward. Launch through pulse to locate the helper.
 
+### Select text and open side chats
+
+Drag over visible conversation text. Click **Copy** or press **c** or **Ctrl+C** to copy the selection to the Mac clipboard. Click **Side chat** or press **v** to quote it. Esc clears a selection. Live updates to the main transcript pause during selection.
+
+In browse mode **v** opens a blank side chat. The right panel replaces Workspace, or takes the center on narrow screens. Enter sends and Shift+Enter adds a line. On the first send Pulse forks the parent at its latest stable point using group.cjs, then sends your quote and question to that child. It can inherit earlier context. The side panel shows the latest 100 records.
+
+**Esc** returns to Workspace. The selected thread's running subagents and open side chats refresh every two seconds. Click a side chat to reopen it. Click **×** in the list or **Close ×** inside the chat (Ctrl+W), then confirm with **y** to settle it and discard any unsent draft. This keeps its T3 history. Closing does not cancel ongoing work.
+
+### Multi-repository projects
+
+The optional **pulse-repo** skill guides agents around T3's single-repo PR tool. Copy the skills/pulse-repo folder into your project's .claude/skills or .agents/skills directory. You can also run `skills/pulse-repo/resolve /path/to/workspace head-branch` directly. It searches the workspace and its immediate children, groups linked worktrees, and reports ambiguity without creating a PR.
+
+### Workspace
+
 The workspace panel reads branch, pull request, ticket, parent and child data when available. Click **Open in Cursor**, an HTTPS issue or PR, or a related thread. Merge decisions stay on the PR page. Usage comes from `t3 usage limits` and may be unavailable for some accounts. CPU, memory and disk are approximate local readings sampled every ten seconds.
 
 Pulse renders common Markdown including headings, emphasis, bullets, quotes, inline and fenced code, links and wrapping tables. Click an underlined web link to open it in your browser. Terminals that support OSC 8 also offer a native shortcut, often Command-click. Very narrow tables switch to stacked fields. Complex nested markup and HTML are outside this renderer’s scope.

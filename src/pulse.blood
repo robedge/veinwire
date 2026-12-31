@@ -8,6 +8,8 @@ priv struct Thread {
 }
 priv struct Message { role: str, body: str, run: str = "" }
 priv struct State {
+    panel_stamp: str = "", panel_due: u64 = 0, side: Side = Side {},
+    mark: Mark = Mark {}, visible: Vec<str> = [],
     root: str = "", menu: Vec<Choice> = [], menu_at: u64 = 0,
     include_secondary: bool = false, grouping: bool = false, buffer: str = "",
     work_first: u64 = 0, old_first: u64 = 0,     expanded: bool = false, focus: str = "", open_groups: Vec<str> = [],
@@ -125,6 +127,10 @@ priv fn open_thread(mut s: State, index: u64) needs { std.sys.Process, std.sys.S
     s.offset = 0
     s.usage_open = false
     s.workspace.clear()
+    s.side = Side {}
+    s.mark = Mark {}
+    s.panel_due = 0
+    s.panel_stamp = ""
     s.info.clear()
     if index < s.threads.len() { s.destination = s.threads[index].project_id.clone() }
     s.cache_width = 0

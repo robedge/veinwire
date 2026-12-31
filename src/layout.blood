@@ -9,7 +9,7 @@ priv struct Layout {
 
 priv fn layout(s: State,w: u64,h: u64) -> Layout {
     let left: u64 = if w < 84 { 20 } else if w < 112 { 26 } else if w < 135 { 29 } else { smaller(44,w/4) }
-    let right: u64 = if !s.panel || w < 112 { 0 } else { smaller(39, 28+(w-112)/5) }
+    let right: u64 = if s.side.open && w>=112 { smaller(56,w/3) } else if !s.panel || w < 112 { 0 } else { smaller(39, 28+(w-112)/5) }
     let center = w-left-right
     let head: u64 = if h >= 24 { 4 } else { 2 }
     let tail: u64 = if h >= 32 { 10 } else if h >= 24 { 8 } else { 6 }
@@ -120,9 +120,11 @@ priv fn context_pane(s: State, d: Layout) -> Pane {
         let detail = s.info[ix]
         let title_row = detail.text.starts_with("─ ")
         let link = !detail.action.is_empty()
-        let color = if title_row { SUBTLE } else if ix == 0 { WHITE } else if link { PINK } else { SOFT }
+        let color = if detail.text.starts_with("● ") { GREEN } else if title_row { SUBTLE } else if ix == 0 { WHITE } else if link { PINK } else { SOFT }
         let text = if title_row { detail.text[4..].clone() } else { detail.text.clone() }
-        single(mut pane,text,color,title_row || ix == 0)
+        if detail.action.starts_with("side:") && detail.action.len()>5 {
+            single(mut pane,"${clip_label(text,w-7)}  ×",color)
+        } else { single(mut pane,text,color,title_row || ix == 0) }
     }
     if d.head == 4 { divider(mut pane) }
     let usage = Band { bg: RAIL }

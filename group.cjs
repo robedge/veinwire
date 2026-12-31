@@ -4,7 +4,8 @@ const fs = require('node:fs')
 const path = require('node:path')
 const {randomUUID} = require('node:crypto')
 const dir = path.join(process.env.T3CODE_HOME, 'userdata')
-const [threadId, id, name, previous] = process.argv.slice(2)
+const [threadId, id, name, previous, mode] = process.argv.slice(2)
+const fork = mode === 'side-chat'
 function run(binary, args) {
   return execFileSync(binary, args, {encoding:'utf8',timeout:4000,stdio:['ignore','pipe','pipe']}).trim()
 }
@@ -41,19 +42,25 @@ async function dispatch(port, token, payload) {
 async function main() {
   const {port}=JSON.parse(fs.readFileSync(path.join(dir,'server-runtime.json')))
   if (!Number.isInteger(port) || !threadId) throw Error()
-  const expectedGroup=groupFor('thread_id',threadId)
+  const expectedGroup=fork ? null : groupFor('thread_id',threadId)
   if ((expectedGroup?.id || '')!==previous) throw Error()
   const group=id ? groupFor("json_extract(payload_json,'$.group.id')",id) : name ? {id:randomUUID(),name} : null
   if (id && !group) throw Error()
-  const session=JSON.parse(run('t3',['auth','session','issue','--json','--ttl','1m','--label','Pulse groups','--scope','orchestration:read','--scope','orchestration:operate']))
+  const child=randomUUID()
+  const payload = fork ? {
+    type:'thread.fork',commandId:randomUUID(),createdBy:'user',creationSource:'web',
+    sourceThreadId:threadId,targetThreadId:child,sourcePoint:{type:'latest_stable'},
+    sideChat:true,title:name || 'Side chat'
+  } : {type:'thread.group.set',commandId:randomUUID(),threadId,group,expectedGroup}
+  const session=JSON.parse(run('t3',['auth','session','issue','--json','--ttl','1m','--label','Pulse workspace','--scope','orchestration:read','--scope','orchestration:operate']))
   try {
-    await dispatch(port,session.token,{type:'thread.group.set',commandId:randomUUID(),threadId,group,expectedGroup})
-    console.log(group?.id || '')
+    await dispatch(port,session.token,payload)
+    console.log(fork ? child : (group?.id || ''))
   } finally {
     try {run('t3',['auth','session','revoke',session.sessionId])} catch { /* expires within one minute */ }
   }
 }
 main().catch(e=>{
-  console.error(e.message==='refused'?'T3 declined the change. Check Thread groups in Settings.':'Group update failed. Refresh and check T3.')
+  console.error(fork ? 'Could not fork this thread. Check T3 before retrying.' : e.message==='refused'?'T3 declined the change. Check Thread groups in Settings.':'Group update failed. Refresh and check T3.')
   process.exitCode=1
 })

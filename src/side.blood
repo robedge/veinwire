@@ -1,0 +1,216 @@
+namespace pulse
+
+priv struct Side {
+    closing: bool = false, open: bool = false, id: str = "", quote: str = "", draft: str = "", pos: u64 = 0,
+    scroll: u64 = 0, tag: str = "", due: u64 = 0, status: str = "", error: str = "",
+    history: Vec<Message> = []
+}
+
+priv fn open_side(mut s: State,id: str,quote: str) {
+    if s.selected>=s.threads.len() { s.notice = "Select a parent thread first"; return }
+    if s.side.id==id && quote.is_empty() && !s.side.draft.is_empty() {
+        s.side.open=true
+        s.side.due=0
+    } else { s.side = Side { open: true,id: id.clone(),quote: quote.clone() } }
+    if s.demo && !id.is_empty() {
+        for t in s.threads { if t.id==id { s.side.history=t.history.clone() } }
+    }
+    s.mark = Mark {}
+    s.notice = ""
+}
+
+priv fn read_side(mut s: State) -> bool needs { std.sys.Process } {
+    if s.side.id.is_empty() { return false }
+    let raw = db_read(s,query(s.side.id,s.side.tag)) ?? (db_read(s,query(s.side.id,s.side.tag,Boundary {},false)) ?? "")
+    let root = std.json.Cursor.new(raw)
+    let tag = root.str_or("tag","") ?? ""
+    if tag.is_empty() { s.side.status = "Reconnecting…"; return true }
+    let status = clean(root.str_or("status","") ?? "")
+    let changed = s.side.status != status
+    s.side.status = status.clone()
+    if tag == s.side.tag { return changed }
+    let history = messages(raw) catch { std.json.Bad { .. } => { return false } }
+    s.side.history = move history
+    s.side.tag = tag.clone()
+    true
+}
+
+priv fn send_side(mut s: State) needs { std.sys.Process, std.sys.Stdio } {
+    let question = s.side.draft.trim()
+    if question.is_empty() { return }
+    let quote = s.side.quote.replace("\n","\n> ")
+    let body = if quote.is_empty() { question.clone() } else { "> $quote\n\n$question" }
+    if body=="-" { s.side.error = "Single dash reserved for stdin"; return }
+    let title = clip_label(question,64).trim()
+    if s.demo {
+        if s.side.id.is_empty() {
+            let id = "demo-${s.threads.len()}"
+            s.side.id = id.clone()
+            s.threads.push(Thread { id: id.clone(),title: title.clone(),secondary: true })
+            s.info.push(Detail { text: "↳ $title",action: "side:$id" })
+        }
+        s.side.history.push(Message { role: "user",body: body.clone() })
+        s.side.history.push(Message { role: "assistant",body: "Demo reply · your main conversation is unchanged." })
+        for i in 0..s.threads.len() {
+            if s.threads[i].id==s.side.id { s.threads[i].history = s.side.history.clone() }
+        }
+    } else {
+        if s.side.id.is_empty() {
+            let cmd = std.sys.command("/usr/bin/env")
+            cmd.args = ["ELECTRON_RUN_AS_NODE=1","/Applications/T3 Code (Nightly).app/Contents/MacOS/T3 Code (Nightly)","${s.root}/group.cjs",s.threads[s.selected].id.clone(),"",title.clone(),"","side-chat"]
+            cmd.timeout_ns = 20000000000
+            let result = std.sys.Process.run(cmd) catch {
+                std.sys.IoError { .. } => { s.side.error = "Check T3 Nightly"; return },
+                std.sys.Nonzero { output: failed } => { s.side.error = clean(failed.stderr.trim()); return }
+            }
+            s.side.id = result.stdout.trim()
+        }
+        let id = s.side.id.clone()
+        if id.is_empty() || id==s.threads[s.selected].id { s.side.error = "Missing side chat ID"; return }
+        let .Some(_) = call(mut s,["thread","send","--",id.clone(),body.clone()]) else {
+            s.side.error = s.notice.clone()
+            s.notice = ""
+            return
+        }
+        s.side.status = "Sent"
+    }
+    s.side.error = ""
+    s.side.draft = ""
+    s.side.pos = 0
+    s.side.quote = ""
+    s.side.scroll = 0
+    s.side.due = 0
+}
+
+priv fn close_side(mut s: State) needs { std.sys.Process,std.sys.Stdio } {
+    let id=s.side.id.clone()
+    s.side.closing=false
+    if !id.is_empty() {
+        if !s.demo {
+            let .Some(_) = call(mut s,["thread","settle",id.clone(),"--json"]) else {
+                s.side.error=s.notice.clone()
+                s.notice=""
+                return
+            }
+        }
+        for i in 0..s.threads.len() {
+            if s.threads[i].id==id { s.threads[i].settled=true }
+        }
+        let rows: Vec<Detail>=[]
+        for row in s.info { if row.action!="side:$id" { rows.push(row.clone()) } }
+        s.info=move rows
+        s.panel_stamp=""
+    }
+    s.side=Side {}
+    s.notice="Side chat closed"
+    s.panel_due=0
+}
+
+priv fn side_key(mut s: State,key: str,w: u64,h: u64) needs { std.sys.Process,std.sys.Stdio } {
+    if key=="\x1b[201~" { s.pasting=false; return }
+    if !s.pasting && key=="\x1b[200~" { s.pasting=true; return }
+    let k = if s.pasting { clean(key.replace("\r","\n")) } else { key.clone() }
+    if s.side.closing {
+        if s.pasting { return }
+        if k=="y" || k=="Y" { close_side(mut s) }
+        else if k=="\x1b" || k=="n" { s.side.closing=false }
+        else if k.starts_with("\x1b[<0;") && k.ends_with("M") {
+            let parts=k[3..k.len()-1].clone().split(";")
+            if parts.len()==3 && parts[2]=="1" {
+                let x=std.num.parse_u64(parts[1]) ?? 0
+                if x>=w-6 && x<=w-2 { close_side(mut s) }
+                else { s.side.closing=false }
+            }
+        }
+        return
+    }
+    if !s.pasting {
+        if k.starts_with("\x1b[<") {
+            if !k.ends_with("M") || w<64 || h<14 { return }
+            let parts = k[3..k.len()-1].clone().split(";")
+            if parts.len()!=3 { return }
+            let x = std.num.parse_u64(parts[1]) ?? 0
+            let y = std.num.parse_u64(parts[2]) ?? 0
+            let d = layout(s,w,h)
+            if x<=if d.right>0 { w-d.right } else { d.left } { return }
+            if parts[0]=="64" { s.side.scroll+=3 }
+            if parts[0]=="65" { s.side.scroll=s.side.scroll.saturating_sub(3) }
+            if parts[0]!="0" { return }
+            if y==1 { k=if x>=w-9 { "\x17" } else { "\x1b" } } else if y==h && x>=w-10 { k="\r" } else { return }
+        }
+        if k=="\x17" || k=="\x1b[119;5u" { s.side.closing=true; return }
+        if k=="\x1b" { s.side.open=false; s.panel_due=0; return }
+        if k=="\r" { send_side(mut s); return }
+        if k=="\x1b[5~" { s.side.scroll+=6; return }
+        if k=="\x1b[6~" { s.side.scroll=s.side.scroll.saturating_sub(6); return }
+    }
+    let temp = State { fresh:s.side.draft.clone(),cursor:s.side.pos,pasting:s.pasting }
+    edit_key(mut temp,k)
+    s.side.draft = std.mem.take(mut temp.fresh)
+    s.side.pos = temp.cursor
+}
+
+priv fn side_pane(mut s: State,d: Layout,mut page: Surface) {
+    let width = if d.right>0 { d.right } else { d.center }
+    let pane = Pane { width,bg: RAIL }
+    let n = width-4
+    if s.side.closing {
+        single(mut pane,"${fit("Close?  [n] Cancel",n-7)}[y] Yes",GOLD,true)
+    } else { single(mut pane,"${fit("‹ Esc  Side chat",n-7)}Close ×",WHITE,true) }
+    let status = if s.side.closing { if s.side.id.is_empty() { "Discard this draft?" } else { "Settle chat and discard draft?" } } else if !s.side.error.is_empty() { s.side.error.clone() } else if s.side.id.is_empty() { "From ${s.threads[s.selected].title}" } else { s.side.status.clone() }
+    single(mut pane,status,if s.side.error.is_empty() { SOFT } else { GOLD })
+    divider(mut pane)
+    let lines: Vec<str> = []
+    render_messages(mut lines,s.side.history,n)
+    if !s.side.quote.is_empty() {
+        lines.push("$ROSE Selected text")
+        for row in s.side.quote.split("\n") { for part in draft_rows(row,0,n).rows { lines.push(part.clone()) } }
+    }
+    let height = d.h-9
+    let max = lines.len().saturating_sub(height)
+    s.side.scroll=smaller(s.side.scroll,max)
+    for j in 0..height {
+        let i = max-s.side.scroll+j
+        if i<lines.len() { pane.bands.push(rich_line(lines[i],2)) } else { blank(mut pane) }
+    }
+    divider(mut pane)
+    let parts = draft_rows(s.side.draft,s.side.pos,n-1)
+    let top = parts.y.saturating_sub(3)
+    for j in 0..4 {
+        let row = if s.side.draft.is_empty() && j==0 { "Ask a follow-up…" } else if j+top<parts.rows.len() { parts.rows[j+top].clone() } else { "" }
+        single(mut pane,row,if s.side.draft.is_empty() { SUBTLE } else { WHITE })
+    }
+    single(mut pane,"${fit("Shift+↵ New line",n-6)}Send ↵",PINK,true)
+    page.caret=!s.side.closing
+    page.cx=d.left+if d.right>0 { d.center } else { 0 }+2+parts.x
+    page.cy=d.h-5+parts.y-top
+    if d.right>0 { page.right=move pane } else { page.center=move pane }
+}
+
+test "back reopens right panel and close settles only the side chat" {
+    provide { std.sys.Host } {
+        let s=demo()
+        s.threads[0].draft="main draft"
+        open_side(mut s,"b","")
+        assert consume(mut s,"q\x1b[13;2unext\x1b",152,42)
+        assert s.side.draft=="q\nnext" && !s.side.open
+        open_side(mut s,"b","")
+        assert frame(mut s,84,24).contains("Close ×")
+        assert consume(mut s,"\x17n",152,42)
+        assert s.side.open && !s.side.closing
+        assert consume(mut s,"\x1b[<0;150;1M\x1b[<0;149;1M",152,42)
+        assert !s.side.open && s.threads[1].settled && !s.threads[0].settled
+        assert draft(s)=="main draft"
+    }
+}
+
+test "workspace close button requires confirmation and leaves main chat open" {
+    provide { std.sys.Host } {
+        let s=demo()
+        let _=frame(mut s,152,42)
+        assert consume(mut s,"\x1b[<0;150;20M\x1b[<0;150;20m",152,42)
+        assert s.side.closing && s.side.id=="b" && !s.threads[1].settled
+        assert consume(mut s,"y",152,42)
+        assert !s.side.open && s.threads[1].settled && s.selected==0
+    }
+}
