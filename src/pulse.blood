@@ -8,6 +8,7 @@ priv struct Thread {
 }
 priv struct Message { role: str, body: str, run: str = "" }
 priv struct State {
+    watch: Watch = Watch {},
     panel_stamp: str = "", panel_due: u64 = 0, side: Side = Side {},
     mark: Mark = Mark {}, visible: Vec<str> = [],
     root: str = "", menu: Vec<Choice> = [], menu_at: u64 = 0,
@@ -127,6 +128,7 @@ priv fn open_thread(mut s: State, index: u64) needs { std.sys.Process, std.sys.S
     s.offset = 0
     s.usage_open = false
     s.workspace.clear()
+    s.watch = Watch {}
     s.side = Side {}
     s.mark = Mark {}
     s.panel_due = 0

@@ -162,7 +162,8 @@ priv fn surface(mut s: State,d: Layout) -> Surface {
         else { blank(mut page.center) }
     }
     footer(s,d,mut page)
-    if s.side.open { side_pane(mut s,d,mut page) }
+    if !s.watch.id.is_empty() { agent_pane(mut s,d,mut page) }
+    else if s.side.open { side_pane(mut s,d,mut page) }
     page
 }
 

@@ -28,11 +28,15 @@ priv fn run(mut s: State, fd: std.os.Fd) needs { std.sys.Stdio, std.sys.Tty, std
             if sync_sections(mut s) { redraw = true }
             sections = now + 5000000000
         }
-        if !s.demo && now >= s.panel_due && !s.usage_open && d.right>0 && s.selected<s.threads.len() && !s.side.open {
+        if !s.demo && now >= s.panel_due && !s.usage_open && d.right>0 && s.selected<s.threads.len() && !s.side.open && s.watch.id.is_empty() {
             let old = s.panel_stamp.clone()
             details(mut s)
             if old != s.panel_stamp { redraw = true }
             s.panel_due = now+2000000000
+        }
+        if !s.watch.id.is_empty() && !s.demo && now>=s.watch.due {
+            if poll_agent(mut s) { redraw=true }
+            s.watch.due=now+800000000
         }
         if s.side.open && !s.demo && now >= s.side.due {
             if read_side(mut s) { redraw = true }

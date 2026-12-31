@@ -71,6 +71,7 @@ priv fn click(mut s: State, key: str, w: u64, h: u64) -> str {
 }
 
 priv fn handle(mut s: State, key: str, w: u64, h: u64) needs { std.sys.Process, std.sys.Stdio } {
+    if !s.watch.id.is_empty() { watch_key(mut s,key,w,h); return }
     if s.side.open { side_key(mut s,key,w,h); return }
     if !s.pasting && !s.picker && !s.skills.open && !s.grouping && s.menu.is_empty() && w>=64 && h>=14 {
         if selection_key(mut s,key,layout(s,w,h)) { return }
@@ -239,7 +240,7 @@ priv fn consume(mut s: State, data: str, w: u64, h: u64) -> bool needs { std.sys
         }
         let raw = data[at..end].clone()
         let key = if s.pasting { raw.clone() } else { normalize(raw) }
-        if !s.pasting && (key == "\x11" || key == "\x03" && s.mark.text.is_empty() || (!s.side.open && !s.grouping && !s.picker && !s.composing && key == "q")) { return false }
+        if !s.pasting && (key == "\x11" || key == "\x03" && s.mark.text.is_empty() || (s.watch.id.is_empty() && !s.side.open && !s.grouping && !s.picker && !s.composing && key == "q")) { return false }
         handle(mut s, key, w, h)
         if s.skills.open && !key.starts_with("\x1b[<") && key!="\x1b[A" && key!="\x1b[B" { filter_skills(mut s) }
         at = end
@@ -249,7 +250,7 @@ priv fn consume(mut s: State, data: str, w: u64, h: u64) -> bool needs { std.sys
 
 priv fn demo() -> State {
     State { project: "~/dev/orbit", demo: true, info: [
-        Detail { text: "◈ Orbit" }, Detail { text: "↗ Open in Cursor" }, Detail { text: "  perf/search" }, Detail { text: "─ Pull requests" }, Detail { text: "#42   Index updates" }, Detail { text: "─ Lineage" }, Detail { text: "Root thread" }, Detail { text: "─ Running subagents" }, Detail { text: "● Check file watcher" }, Detail { text: "─ Side chats" }, Detail { text: "+ New side chat   [v]",action: "side:" }, Detail { text: "↳ Palette for dark mode", action: "side:b" }
+        Detail { text: "◈ Orbit" }, Detail { text: "↗ Open in Cursor" }, Detail { text: "  perf/search" }, Detail { text: "─ Pull requests" }, Detail { text: "#42   Index updates" }, Detail { text: "─ Lineage" }, Detail { text: "Root thread" }, Detail { text: "─ Running subagents" }, Detail { text: "● Check file watcher", action: "agent:demo" }, Detail { text: "─ Side chats" }, Detail { text: "+ New side chat   [v]",action: "side:" }, Detail { text: "↳ Palette for dark mode", action: "side:b" }
     ], threads: [
         Thread { id: "a", title: "Tune the search index", status: "completed", model: "project model", project_name: "Orbit", history: [
             Message { role: "user", body: "Why does search slow down after the first keystroke?" },

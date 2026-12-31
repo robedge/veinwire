@@ -4,7 +4,7 @@ priv struct Detail { text: str, action: str = "" }
 priv fn details(mut s: State) needs { std.sys.Process } {
     let id = s.threads[s.selected].id.replace("'", "''")
     let sql = "SELECT json_object('project',p.title,'path',coalesce(nullif(json_extract(t.payload_json,'$.worktreePath'),''),p.workspace_root),'branch',json_extract(t.payload_json,'$.branch'),'prs',json_extract(t.payload_json,'$.pullRequests'),'issues',json_extract(t.payload_json,'$.issues'),'parent',json_extract(t.payload_json,'$.lineage.parentThreadId'),'chats',(SELECT json_group_array(json_object('id',thread_id,'title',title)) FROM (SELECT thread_id,title FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL AND json_extract(payload_json,'$.lineage.parentThreadId')='$id' AND json_extract(payload_json,'$.lineage.sideChat')=1 AND json_extract(payload_json,'$.settledOverride') IS NOT 'settled' ORDER BY updated_at DESC))) FROM orchestration_v2_projection_threads t JOIN projection_projects p ON t.project_id=p.project_id WHERE t.thread_id='$id';"
-    let agents = "(SELECT json_group_array(json_object('title',json_extract(payload_json,'$.title'),'progress',substr(json_extract(payload_json,'$.progress'),1,100),'model',json_extract(payload_json,'$.model'))) FROM orchestration_v2_projection_subagents WHERE thread_id='$id' AND status='running' AND completed_at IS NULL)"
+    let agents = "(SELECT json_group_array(json_object('id',subagent_id,'title',json_extract(payload_json,'$.title'),'progress',substr(json_extract(payload_json,'$.progress'),1,100),'model',json_extract(payload_json,'$.model'))) FROM orchestration_v2_projection_subagents WHERE thread_id='$id' AND status='running' AND completed_at IS NULL)"
     let raw = db_read(s,sql.replace("'chats',","'agents',$agents,'chats',")) ?? (db_read(s,sql) ?? "")
     if raw.is_empty() || raw == s.panel_stamp { return }
     s.panel_stamp = raw.clone()
@@ -24,9 +24,11 @@ priv fn parse_info(s: State, raw: str) -> Vec<Detail> fails { std.json.Bad } {
             let title = clean((agent.opt_str("title") ?? .None) ?? "Subagent")
             let progress = clean((agent.opt_str("progress") ?? .None) ?? "")
             let model = clean((agent.opt_str("model") ?? .None) ?? "")
-            rows.push(Detail { text: "● $title" })
+            let id = agent.str_or("id","")?
+            let action = if id.is_empty() { "" } else { "agent:$id" }
+            rows.push(Detail { text: "● $title", action: action.clone() })
             let label = if progress.is_empty() { model.clone() } else { progress.clone() }
-            if !label.is_empty() { rows.push(Detail { text: "  $label" }) }
+            if !label.is_empty() { rows.push(Detail { text: "  $label", action: action.clone() }) }
         }
     }
     rows.push(Detail { text: "─ Side chats" })
@@ -87,6 +89,7 @@ priv fn detail_action(mut s: State, y: u64) needs { std.sys.Process, std.sys.Std
         if ix < s.threads.len() { open_thread(mut s, ix) }
         return
     }
+    if action.starts_with("agent:") { watch_agent(mut s,action[6..].clone()); return }
     if action.starts_with("side:") { open_side(mut s,action[5..].clone(),""); return }
     if s.demo { return }
     if action.starts_with("cursor:") && !action.starts_with("cursor:/") { s.notice = "No local workspace path for Cursor"; return }

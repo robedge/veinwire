@@ -85,6 +85,10 @@ In browse mode **v** opens a blank side chat. The right panel replaces Workspace
 
 **Esc** returns to Workspace. The selected thread's running subagents and open side chats refresh every two seconds. Click a side chat to reopen it. Click **×** in the list or **Close ×** inside the chat (Ctrl+W), then confirm with **y** to settle it and discard any unsent draft. This keeps its T3 history. Closing does not cancel ongoing work.
 
+### Watch a subagent
+
+Click a name or progress line under **Running subagents** in Workspace. The right panel follows the task, latest activity and recent messages that T3 exposes. It stays open for the final result. Scroll with the mouse wheel, arrow keys or Page Up and Page Down. Press Esc or click × to return. The viewer is read-only and leaves the agent running.
+
 ### Multi-repository projects
 
 The optional **pulse-repo** skill guides agents around T3's single-repo PR tool. Copy the skills/pulse-repo folder into your project's .claude/skills or .agents/skills directory. You can also run `skills/pulse-repo/resolve /path/to/workspace head-branch` directly. It searches the workspace and its immediate children, groups linked worktrees, and reports ambiguity without creating a PR.

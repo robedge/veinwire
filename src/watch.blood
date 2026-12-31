@@ -1,0 +1,133 @@
+namespace pulse
+
+// Watching a child never changes the side-chat draft or its send target.
+priv struct Watch {
+    id:str="", due:u64=0, scroll:u64=0, tag:str="", stamp:str="",
+    title:str="Subagent", status:str="Loading…", progress:str="", task:str="",
+    prompt:str="", result:str="", history:Vec<Message>=[]
+}
+
+priv fn watch_agent(mut s:State,id:str) {
+    s.watch=Watch { id:id.clone() }
+    if s.demo {
+        s.watch.title="Check file watcher"
+        s.watch.status="running"
+        s.watch.prompt="Check that renaming a file updates the search index."
+        s.watch.progress="Running watcher tests"
+        s.watch.history=[Message { role:"assistant",body:"The old path disappeared. I’m checking that the new one is searchable." }]
+    }
+}
+
+priv fn poll_agent(mut s:State) -> bool needs { std.sys.Process } {
+    if s.selected>=s.threads.len() { return false }
+    let parent=s.threads[s.selected].id.replace("'","''")
+    let id=s.watch.id.replace("'","''")
+    let sql="SELECT json_object('child',child_thread_id,'status',status,'title',json_extract(payload_json,'$.title'),'progress',json_extract(payload_json,'$.progress'),'prompt',json_extract(payload_json,'$.prompt'),'result',json_extract(payload_json,'$.result')) FROM orchestration_v2_projection_subagents WHERE thread_id='$parent' AND subagent_id='$id';"
+    let raw=db_read(s,sql) ?? ""
+    if raw.is_empty() {
+        let changed=s.watch.status!="Unavailable"
+        s.watch.status="Unavailable"
+        s.watch.stamp=""
+        return changed
+    }
+    let meta=std.json.Cursor.new(raw)
+    let changed=raw!=s.watch.stamp
+    if changed {
+        s.watch.title=clean(meta.str_or("title","Subagent") ?? "Subagent")
+        s.watch.status=clean(meta.str_or("status","") ?? "")
+        s.watch.prompt=clean(meta.str_or("prompt","") ?? "")
+        s.watch.progress=clean(meta.str_or("progress","") ?? "")
+        s.watch.result=clean(meta.str_or("result","") ?? "")
+        s.watch.stamp=raw.clone()
+    }
+    let child=meta.str_or("child","") ?? ""
+    if child.is_empty() || child==s.threads[s.selected].id { return changed }
+    let data=db_read(s,query(child,s.watch.tag)) ?? (db_read(s,query(child,s.watch.tag,Boundary {},false)) ?? "")
+    let root=std.json.Cursor.new(data)
+    let task=clean(root.str_or("task","") ?? "")
+    if task!=s.watch.task { s.watch.task=task.clone(); changed=true }
+    let tag=root.str_or("tag","") ?? ""
+    if tag.is_empty() || tag==s.watch.tag { return changed }
+    let history=messages(data) catch { std.json.Bad { .. } => { return changed } }
+    s.watch.history=move history
+    s.watch.tag=tag.clone()
+    true
+}
+
+priv fn watch_key(mut s:State,key:str,w:u64,h:u64) {
+    if key=="\x1b[201~" { s.pasting=false; return }
+    if key=="\x1b[200~" { s.pasting=true; return }
+    if s.pasting { return }
+    let k=key.clone()
+    if key.starts_with("\x1b[<") && key.ends_with("M") && w>=64 && h>=14 {
+        let parts=key[3..key.len()-1].clone().split(";")
+        if parts.len()!=3 { return }
+        let d=layout(s,w,h)
+        let x=std.num.parse_u64(parts[1]) ?? 0
+        if x<=if d.right>0 { w-d.right } else { d.left } { return }
+        if parts[0]=="0" && parts[2]=="1" { k="\x1b" }
+        if parts[0]=="64" { s.watch.scroll+=3 }
+        if parts[0]=="65" { s.watch.scroll=s.watch.scroll.saturating_sub(3) }
+    }
+    if k=="\x1b" || k=="\x17" || k=="q" { s.watch=Watch {}; s.panel_due=0; return }
+    if k=="\x1b[A" { s.watch.scroll+=1 }
+    if k=="\x1b[B" { s.watch.scroll=s.watch.scroll.saturating_sub(1) }
+    if k=="\x1b[5~" { s.watch.scroll+=h.saturating_sub(8) }
+    if k=="\x1b[6~" { s.watch.scroll=s.watch.scroll.saturating_sub(h.saturating_sub(8)) }
+    if k=="\x1b[F" { s.watch.scroll=0 }
+}
+
+priv fn agent_pane(mut s:State,d:Layout,mut page:Surface) {
+    let width=if d.right>0 { d.right } else { d.center }
+    let n=width-4
+    let pane=Pane { width,bg:RAIL }
+    single(mut pane,"${fit("‹ Subagent",n-7)}Esc   ×",WHITE,true)
+    single(mut pane,s.watch.title,TEXT,true)
+    let running=active(s.watch.status)
+    single(mut pane,"● ${s.watch.status}",if running { GREEN } else { GOLD })
+    divider(mut pane)
+    let lines:Vec<str>=[]
+    let result=s.watch.result.clone()
+    let prompt=s.watch.prompt.clone()
+    for m in s.watch.history {
+        if m.role=="user" && m.body==prompt { prompt="" }
+        if m.role=="assistant" && m.body==result { result="" }
+    }
+    if !prompt.is_empty() { lines.push("$ROSE› Task"); markdown(mut lines,prompt,n); lines.push("") }
+    render_messages(mut lines,s.watch.history,n)
+    if !result.is_empty() { lines.push("$RED◆ Result"); markdown(mut lines,result,n) }
+    if running {
+        let activity=if s.watch.task.is_empty() { s.watch.progress.clone() } else { s.watch.task.clone() }
+        if !activity.is_empty() {
+            for row in draft_rows(activity,0,n).rows { lines.push("$ROSE$row") }
+        } else if lines.is_empty() { lines.push("Waiting for activity…") }
+    }
+    let height=d.h-6
+    let max=lines.len().saturating_sub(height)
+    s.watch.scroll=smaller(s.watch.scroll,max)
+    for j in 0..height {
+        let i=max-s.watch.scroll+j
+        if i<lines.len() { pane.bands.push(rich_line(lines[i],2)) } else { blank(mut pane) }
+    }
+    divider(mut pane)
+    single(mut pane,"↑↓ Scroll    Esc Back   Read only",SOFT)
+    page.caret=false
+    if d.right>0 { page.right=move pane } else { page.center=move pane }
+}
+
+test "open a running subagent and return without sending or settling" {
+    provide { std.sys.Host } {
+        let s=demo()
+        s.side.draft="saved"
+        s.threads[0].draft="parent"
+        let _=frame(mut s,152,42)
+        assert consume(mut s,"\x1b[<0;138;16M",152,42)
+        assert frame(mut s,152,42).contains("Running watcher tests")
+        assert consume(mut s,"hi\r\x1b[200~q\r\x1b[201~",152,42)
+        assert s.watch.id=="demo" && !s.side.open
+        assert frame(mut s,80,20).contains("Read only")
+        assert consume(mut s,"\x1b[<0;150;1M",152,42)
+        assert s.watch.id.is_empty() && s.side.draft=="saved" && draft(s)=="parent"
+        assert frame(mut s,152,42).contains("Workspace")
+    }
+}
