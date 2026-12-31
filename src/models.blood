@@ -1,0 +1,136 @@
+namespace pulse
+
+priv struct Choice { provider: str, name: str, model: str, option: str = "", levels: Vec<str> = [] }
+priv fn catalog(s: State, config: str, manifest: str, cache: str) -> Vec<Choice> needs { std.sys.Process } fails { std.json.Bad } {
+    let providers = std.json.Cursor.new(config).field("providerInstances")?
+    let models = std.json.Cursor.new(manifest).field("manifest")?.field("currentModels")?
+    let result: Vec<Choice> = []
+    while providers.next_field()? is .Some(field) {
+        let id = std.text.from_utf8_slice(field.key_raw) ?? ""
+        if id.is_empty() || !field.value.bool_or("enabled", true)? { continue }
+        let driver = field.value.str_or("driver", id)?
+        let name = clean(field.value.str_or("displayName", id) ?? id.clone())
+        let .Some(raw_list) = models.opt_field(driver)? else {
+            if !s.demo {
+                for slug in previous_models(s,id) {
+                    result.push(Choice { provider: id.clone(), name: "$name · recent", model: slug.clone() })
+                }
+            }
+            continue
+        }
+        let list = raw_list
+        while list.next_elem()? is .Some(item) {
+            let slug = clean(item.as_str()?)
+            let levels: Vec<str> = if driver == "claudeAgent" { claude_levels(manifest,slug) ?? [] }
+                else if driver == "codex" { codex_levels(cache,slug) ?? [] } else { [] }
+            let option = if driver == "codex" { "reasoningEffort" } else { "effort" }
+            result.push(Choice { provider: id.clone(), name: name.clone(), model: slug.clone(), option, levels: move levels })
+        }
+    }
+    result
+}
+
+priv fn picker_view(s: State, width: u64, height: u64) -> Vec<str> {
+    let one = s.choosing_project || s.picking_effort
+    let title = if s.choosing_project { "Choose a project" } else if s.picking_effort { "Reasoning effort" } else { "Provider and model" }
+    let total = s.choices.len()
+    let position = if total == 0 { 0 } else { s.pick+1 }
+    let counter = "$position / $total"
+    let name_width = smaller(21,width/3)
+    let heading = clip_label(title,width-counter.len())
+    let second = if s.picking_effort { clip_label(s.choices[0].model,width) }
+        else if s.choosing_project { rule(width) }
+        else { let first = fit("  PROVIDER",name_width+4); "${first}MODEL" }
+    let lines: Vec<str> = ["$ROSE\x1b[1m$heading$MUTED$counter", "$MUTED$second"]
+    if total == 0 { lines.push("$ROSE  No options found") }
+    let start = s.pick / (height - 2) * (height - 2)
+    for i in start..total {
+        if lines.len() >= height { break }
+        let c = s.choices[i]
+        let style = if i == s.pick { "$ACTIVE$ROSE› " } else { "$INK$LIGHT  " }
+        let label = if one { clip_label(c.name,width-2) } else {
+            let left = clip_label(c.name,name_width)
+            let right = clip_label(c.model,width-name_width-6)
+            let arrow = if c.levels.is_empty() { "  " } else { " ›" }
+            "$left  $LIGHT$right$MUTED$arrow"
+        }
+        lines.push("$style$label$INK")
+    }
+    lines
+}
+
+priv fn pick_key(mut s: State, key: str, w: u64, h: u64) needs { std.sys.Process, std.sys.Stdio } {
+    if s.picking_effort && (key == "\x1b" || key == "\x1b[D") { back_to_models(mut s); return }
+    if key == "\x1b" || key == "\x10" { close_picker(mut s); return }
+    if w < 64 || h < 14 || s.choices.is_empty() { return }
+    if key == "\x1b[A" || key.starts_with("\x1b[<64;") { if s.pick > 0 { s.pick -= 1 }; return }
+    if key == "\x1b[B" || key.starts_with("\x1b[<65;") { if s.pick + 1 < s.choices.len() { s.pick += 1 }; return }
+    if key.starts_with("\x1b[<0;") && key.ends_with("M") {
+        let parts = key[3..key.len()-1].clone().split(";")
+        if parts.len() != 3 { return }
+        let x = std.num.parse_u64(parts[1]) ?? 0
+        let y = std.num.parse_u64(parts[2]) ?? 0
+        let d = layout(s,w,h)
+        if x <= d.left || x > w-d.right || y < d.head+3 || y > h-d.tail { close_picker(mut s); return }
+        let pos = s.pick / (d.feed-2) * (d.feed-2) + y-d.head-3
+        if pos >= s.choices.len() { return }
+        s.pick = pos
+    } else if key != "\r" { return }
+    let provider = s.choices[s.pick].provider.clone()
+    if s.choosing_project {
+        s.destination_name = s.choices[s.pick].name.clone()
+        s.destination = provider.clone()
+        close_picker(mut s)
+        open_thread(mut s,s.threads.len())
+        compose(mut s)
+        return
+    }
+    if !s.picking_effort && !s.choices[s.pick].levels.is_empty() { begin_effort(mut s); return }
+    let effort = if s.picking_effort { s.choices[s.pick].option.clone() } else { "" }
+    let model = s.choices[s.pick].model.clone()
+    if s.picking_effort { back_to_models(mut s) }
+    let i = s.selected
+    s.picker = false
+    if i < s.threads.len() {
+        if !s.demo {
+            let id = s.threads[i].id.clone()
+            let .Some(_) = call(mut s, option_args("configure",provider,model,effort,id)) else { return }
+        }
+        s.threads[i].effort = effort.clone()
+        s.threads[i].provider = provider.clone()
+        s.threads[i].model = model.clone()
+    } else { s.new_effort = effort.clone(); s.new_provider = provider.clone(); s.new_model = model.clone() }
+    s.notice = ""
+}
+
+priv fn projects(s: State) -> Vec<Choice> needs { std.sys.Process } fails { std.json.Bad } {
+    if s.demo { return [Choice { provider: "scratch", name: "No project", model: "" }, Choice { provider: "orbit", name: "Orbit", model: "" }] }
+    let .Some(raw) = db_read(s,"SELECT json_group_array(json_object('id',project_id,'name',title)) FROM (SELECT project_id,title FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY title!='No project',title COLLATE NOCASE);") else { return [] }
+    let items = std.json.Cursor.new(raw)
+    let result: Vec<Choice> = []
+    while items.next_elem()? is .Some(item) {
+        result.push(Choice { provider: item.field("id")?.as_str()?, name: clean(item.field("name")?.as_str()?), model: "" })
+    }
+    result
+}
+
+priv fn close_picker(mut s: State) {
+    if s.picking_effort { back_to_models(mut s) }
+    if s.choosing_project {
+        s.choices = std.mem.take(mut s.models)
+        s.choosing_project = false
+        s.pick = 0
+    }
+    s.picker = false
+}
+
+priv fn previous_models(s: State, provider: str) -> Vec<str> needs { std.sys.Process } {
+    let safe = provider.replace("'","''")
+    let sql = "SELECT DISTINCT json_extract(payload_json,'$.modelSelection.model') FROM orchestration_v2_projection_threads WHERE json_extract(payload_json,'$.modelSelection.instanceId')='$safe' AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 24;"
+    let raw = db_read(s,sql) ?? ""
+    let result: Vec<str> = []
+    for name in raw.lines() {
+        if !name.is_empty() { result.push(clean(name)) }
+    }
+    result
+}

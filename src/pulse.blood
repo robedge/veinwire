@@ -1,0 +1,244 @@
+namespace pulse
+
+priv struct Thread {
+    secondary: bool = false, settled: bool = false, group: str = "", group_name: str = "",
+    effort: str = "", provider: str = "", project_id: str = "", project_name: str = "",
+    id: str, title: str, status: str = "idle", model: str = "",
+    history: Vec<Message> = [], draft: str = ""
+}
+priv struct Message { role: str, body: str, run: str = "" }
+priv struct State {
+    root: str = "", menu: Vec<Choice> = [], menu_at: u64 = 0,
+    include_secondary: bool = false, grouping: bool = false, buffer: str = "",
+    work_first: u64 = 0, old_first: u64 = 0,     expanded: bool = false, focus: str = "", open_groups: Vec<str> = [],
+    cli_limit: u64 = 0,
+    before: Boundary = Boundary {}, anchor: Boundary = Boundary {}, paged: bool = false,
+    older: Vec<HistoryPage> = [], past_lines: u64 = 0, want_older: bool = false,
+    links: Vec<LinkHit> = [],
+    full_paint: bool = true, cache_width: u64 = 0, cached: Vec<str> = [],
+    usage_open: bool = false, workspace: Vec<Detail> = [], provider_names: Map<str,str> = Map.new<str,str>(),
+    panel: bool = true, info: Vec<Detail> = [], stats: Vec<str> = [], offset: u64 = 0,
+    choosing_project: bool = false, models: Vec<Choice> = [], destination_name: str = "",
+    choices: Vec<Choice> = [], picker: bool = false, pick: u64 = 0,
+    model_at: u64 = 0, picking_effort: bool = false, new_effort: str = "",
+    new_provider: str = "", new_model: str = "", destination: str = "",
+    task: str = "", db: str = "", tag: str = "", connected: bool = false,
+    project: str = ".", demo: bool = false, hosted: bool = false, threads: Vec<Thread> = [],
+    selected: u64 = 0, first: u64 = 0, scroll: u64 = 0,
+    notice: str = "", composing: bool = false, fresh: str = "",
+    pasting: bool = false, cursor: u64 = 0
+}
+
+priv fn clean(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c >= 32 && (c < 127 || c >= 160) { out.push_char(c) }
+        else if c == 10 { out.push("\n") }
+        else if c == 9 { out.push("    ") }
+    }
+    out
+}
+
+priv fn threads(raw: str) -> Vec<Thread> fails { std.json.Bad } {
+    let items = std.json.Cursor.new(raw)
+    let result: Vec<Thread> = []
+    while items.next_elem()? is .Some(item) {
+        let group = item.opt_field("group")?
+        let gid = if group is .Some(g) { g.str_or("id", "")? } else { "" }
+        let name = if group is .Some(g) { clean(g.str_or("name", "Group")?) } else { "" }
+        result.push(Thread {
+            secondary: item.bool_or("secondary",false)? || item.opt_str("parentThreadId")? is .Some(_) || item.opt_field("workflowRun")? is .Some(_),
+            settled: item.bool_or("settled", false)?, group: gid, group_name: name,
+            effort: clean(item.str_or("effortArg","") ?? ""),
+            provider: clean(item.str_or("providerInstanceId","") ?? ""),
+            project_id: item.str_or("projectId","")?, project_name: clean(item.str_or("project","")?),
+            id: item.field("threadId")?.as_str()?,
+            title: clean(item.str_or("title", "Untitled")?),
+            status: clean(item.str_or("status", "idle")?),
+            model: clean(item.str_or("model", "") ?? "")
+        })
+    }
+    result
+}
+
+priv fn messages(raw: str) -> Vec<Message> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let items = root.field("messages")?
+    let result: Vec<Message> = []
+    let last_run = ""
+    while items.next_elem()? is .Some(item) {
+        let role = clean(item.str_or("role","system")?)
+        if role == "activity" { continue }
+        let run = item.opt_str("runId")? ?? ""
+        let body = clean(item.str_or("text","")?)
+        if role == "assistant" && body.is_empty() { continue }
+        if role == "assistant" && !run.is_empty() && run == last_run {
+            let _ = result.pop() ?? Message { role: "", body: "" }
+        }
+        last_run = if role == "assistant" { run.clone() } else { "" }
+        result.push(Message { role: role.clone(), body: body.clone(), run: run.clone() })
+    }
+    if root.opt_str("error")? is .Some(reason) {
+        result.push(Message { role: "system", body: clean(reason) })
+    }
+    result
+}
+
+priv fn call(mut s: State, move args: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+    s.full_paint = true
+    let action = args[1].clone()
+    std.sys.Stdio.write_out("\x1b[?25l\x1b[H$PANEL$RED  ▰▰  T3 / $action…   \x1b[K") ?? ()
+    let cmd = std.sys.command("t3")
+    cmd.args = move args
+    cmd.timeout_ns = 30000000000
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output: failed } => {
+            s.notice = clean(failed.stderr.trim())
+            if s.notice.is_empty() { s.notice = "T3 command failed" }
+            return .None
+        },
+        std.sys.IoError { .. } => {
+            s.notice = "Check t3 on PATH or timeout. Refresh before retrying."
+            return .None
+        }
+    }
+    .Some(output.stdout)
+}
+
+priv fn open_thread(mut s: State, index: u64) needs { std.sys.Process, std.sys.Stdio } {
+    s.cli_limit = 0
+    s.before = Boundary {}
+    s.anchor = Boundary {}
+    s.paged = false
+    s.want_older = false
+    s.older.clear()
+    s.past_lines = 0
+    s.task = ""
+    s.tag = ""
+    s.connected = false
+    s.focus = ""
+    s.offset = 0
+    s.usage_open = false
+    s.workspace.clear()
+    s.info.clear()
+    if index < s.threads.len() { s.destination = s.threads[index].project_id.clone() }
+    s.cache_width = 0
+    s.selected = index
+    s.scroll = 0
+    s.composing = false
+    s.notice = ""
+    if s.demo || index >= s.threads.len() { return }
+    details(mut s)
+    if follow(mut s, 70) { return }
+    snapshot(mut s,index,PAGE)
+}
+
+// The CLI only offers a newest-N snapshot. Grow it on demand if SQLite
+// is unavailable; the normal live path uses incremental cursor pages.
+priv fn snapshot(mut s: State,index: u64,limit: u64) needs { std.sys.Process, std.sys.Stdio } {
+    let id = s.threads[index].id.clone()
+    let .Some(raw) = call(mut s, ["thread", "show", "--json", "--messages", "$limit", id]) else { return }
+    let history = messages(raw) catch { std.json.Bad { .. } => {
+        s.notice = "Unexpected T3 message data"
+        return
+    } }
+    let root = std.json.Cursor.new(raw)
+    if (root.opt_field("thread") ?? .None) is .Some(info) {
+        s.threads[index].status = clean(info.str_or("status", s.threads[index].status) ?? "unknown")
+    }
+    s.cli_limit = if raw_count(raw) >= limit { limit } else { 0 }
+    s.cache_width = 0
+    s.threads[index].history = move history
+}
+
+priv fn refresh(mut s: State, target: str) needs { std.sys.Process, std.sys.Stdio } {
+    if s.demo { s.notice = "Demo runs locally"; return }
+    let project = s.project.clone()
+    let data = if project == "--all" { all_threads(s) } else { call(mut s, ["thread", "list", "--json", "--project", project.clone()]) }
+    let .Some(raw) = data else { if project == "--all" { s.notice = "Cannot read T3 projects" }; return }
+    let rows = threads(raw) catch { std.json.Bad { .. } => {
+        s.notice = "Unexpected T3 thread data"
+        return
+    } }
+    if s.project != "--all" {
+        if all_threads(s) is .Some(global) {
+            let local = threads(global) ?? []
+            include_groups(mut rows,local)
+        }
+    }
+    let index = rows.len()
+    let rank: u64 = 4
+    let saved = Map.new<str,u64>()
+    for j in 0..s.threads.len() { let _ = saved.insert(s.threads[j].id.clone(),j) }
+    for i in 0..rows.len() {
+        let score = section(rows[i])*2 + if rows[i].group.is_empty() { 0 } else { 1 }
+        if score < rank && !rows[i].settled && !rows[i].secondary { index = i; rank = score }
+        if rows[i].id == target { index = i; rank = 0 }
+        if saved.get_cloned(rows[i].id) is .Some(j) {
+            let old = s.threads[j]
+            rows[i].draft = old.draft.clone()
+
+        }
+    }
+    if index == rows.len() {
+        for j in 0..rows.len() {
+            if !rows[j].secondary { index = j; break }
+        }
+    }
+    s.threads = move rows
+    open_thread(mut s, index)
+}
+
+priv fn draft(s: State) -> str {
+    if s.selected < s.threads.len() { s.threads[s.selected].draft.clone() } else { s.fresh.clone() }
+}
+
+priv fn edit(mut s: State, move value: str) {
+    if s.selected < s.threads.len() { s.threads[s.selected].draft = move value }
+    else { s.fresh = move value }
+}
+
+priv fn send(mut s: State) needs { std.sys.Process, std.sys.Stdio } {
+    let body = draft(s).trim()
+    if body.is_empty() { return }
+    if body == "-" && !s.demo {
+        s.notice = "T3 reserves a single dash for stdin"
+        return
+    }
+    let i = s.selected
+    let new_thread = i == s.threads.len()
+    if s.demo {
+        s.cache_width = 0
+        if new_thread { s.threads.push(Thread { id: "$i", title: body.clone(), project_name: s.destination_name.clone(), model: s.new_model.clone(), effort: s.new_effort.clone(), provider: s.new_provider.clone() }); s.fresh = "" }
+        s.threads[i].history.push(Message { role: "user", body: body.clone() })
+        s.threads[i].history.push(Message { role: "assistant", body: "" })
+        s.threads[i].status = "streaming"
+        edit(mut s, "")
+        s.scroll = 0
+        s.composing = false
+        return
+    }
+    let project = if !s.destination_name.is_empty() || s.project == "--all" { s.destination.clone() } else { s.project.clone() }
+    if new_thread && project.is_empty() { s.notice = "Select a project thread first"; return }
+    let args: Vec<str> = if new_thread && !s.new_model.is_empty() {
+        let launch = option_args("start",s.new_provider,s.new_model,s.new_effort,project)
+        launch.push(body.clone())
+        launch
+    } else if new_thread { ["thread", "start", "--", project.clone(), body.clone()] }
+        else { ["thread", "send", "--", s.threads[i].id.clone(), body.clone()] }
+    let .Some(reply) = call(mut s, move args) else { return }
+    edit(mut s, "")
+    s.composing = false
+    if new_thread {
+        s.threads.push(Thread { id: reply.trim(), title: body.clone(), model: s.new_model.clone(), effort: s.new_effort.clone(), provider: s.new_provider.clone(), project_id: project.clone(), project_name: s.destination_name.clone() })
+    }
+    s.threads[i].settled = false
+    open_thread(mut s, i)
+}
+
+test "T3 wire format" {
+    let rows = threads("[{\"threadId\":\"1\",\"title\":\"Fix\",\"model\":null}]")?
+    assert rows[0].title == "Fix"
+    let history = messages("{\"messages\":[{\"role\":\"assistant\",\"text\":\"ok\"}],\"error\":null}")?
+    assert history[0].body == "ok"
+}

@@ -1,0 +1,94 @@
+namespace pulse
+
+priv fn claude_levels(manifest: str, slug: str) -> Vec<str> fails { std.json.Bad } {
+    let provider = std.json.Cursor.new(manifest).field("manifest")?.field("providers")?.field("claudeAgent")?
+    let models = provider.field("models")?
+    let levels: Vec<str> = []
+    while models.next_elem()? is .Some(item) {
+        if item.str_or("slug","")? != slug { continue }
+        let profile = item.field("profile")?.as_str()?
+        let descriptors = provider.field("profiles")?.field(profile)?.field("capabilities")?.field("optionDescriptors")?
+        while descriptors.next_elem()? is .Some(desc) {
+            if desc.str_or("id","")? != "effort" { continue }
+            let options = desc.field("options")?
+            while options.next_elem()? is .Some(opt) { levels.push(clean(opt.field("id")?.as_str()?)) }
+        }
+        break
+    }
+    levels
+}
+
+priv fn codex_levels(cache: str,slug: str) -> Vec<str> fails { std.json.Bad } {
+    let models = std.json.Cursor.new(cache).field("models")?
+    let levels: Vec<str> = []
+    while models.next_elem()? is .Some(item) {
+        if item.str_or("slug","")? != slug { continue }
+        let opts = item.field("supported_reasoning_levels")?
+        while opts.next_elem()? is .Some(opt) { levels.push(clean(opt.field("effort")?.as_str()?)) }
+        break
+    }
+    levels
+}
+
+priv fn current_effort(s: State) -> str {
+    if s.selected < s.threads.len() { s.threads[s.selected].effort.clone() } else { s.new_effort.clone() }
+}
+
+priv fn option_args(action: str,provider: str,model: str,effort: str,target: str) -> Vec<str> {
+    let args: Vec<str> = ["thread",action.clone(),"--provider",provider.clone(),"--model",model.clone()]
+    if !effort.is_empty() { args.push("--option"); args.push(effort.clone()) }
+    args.push("--")
+    args.push(target.clone())
+    args
+}
+
+priv fn effort_name(option: str) -> str {
+    let parts = option.split("=")
+    if parts.len() != 2 { return "Default" }
+    let id = parts[1]
+    if id == "low" { "Low" } else if id == "medium" { "Medium" }
+    else if id == "high" { "High" } else if id == "xhigh" { "Extra high" }
+    else if id == "max" { "Max" } else if id == "ultra" { "Ultra" }
+    else if id == "persistent" { "Persistent" } else { id.clone() }
+}
+
+priv fn begin_effort(mut s: State) {
+    let choice = s.choices[s.pick]
+    let opts: Vec<Choice> = [Choice { provider: choice.provider.clone(), name: "Provider default", model: choice.model.clone() }]
+    let previous = current_effort(s)
+    let selected: u64 = 0
+    for value in choice.levels {
+        let arg = "${choice.option}=$value"
+        if previous == arg { selected = opts.len() }
+        opts.push(Choice { provider: choice.provider.clone(), model: choice.model.clone(), name: effort_name(arg), option: arg.clone() })
+    }
+    s.model_at = s.pick
+    s.models = std.mem.take(mut s.choices)
+    s.choices = move opts
+    s.picking_effort = true
+    s.pick = selected
+}
+
+priv fn back_to_models(mut s: State) {
+    s.choices = std.mem.take(mut s.models)
+    s.pick = s.model_at
+    s.picking_effort = false
+}
+
+test "effort choices follow model capabilities and use the right T3 flag" {
+    let levels = codex_levels("{\"models\":[{\"slug\":\"sample\",\"supported_reasoning_levels\":[{\"effort\":\"high\"}]}]}","sample")?
+    let s = demo()
+    s.choices = [Choice { provider: "codex", name: "Codex", model: "sample", option: "reasoningEffort", levels: move levels }]
+    provide { std.sys.Host } {
+        assert consume(mut s,"m\r",120,35)
+        assert s.picking_effort
+        assert consume(mut s,"\x1b[B\r",120,35)
+        assert current_effort(s) == "reasoningEffort=high"
+        assert !s.picker && s.choices.len() == 1
+        assert consume(mut s,"m\r\x1b\x1b",120,35)
+        assert current_effort(s) == "reasoningEffort=high"
+    }
+    let args = option_args("start","claudeAgent","sample","effort=xhigh","test")
+    assert args[6] == "--option" && args[7] == "effort=xhigh"
+    assert option_args("configure","codex","sample","","test").len() == 8
+}

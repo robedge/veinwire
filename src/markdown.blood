@@ -1,0 +1,230 @@
+namespace pulse
+
+priv struct Piece { value: str, style: str, close: str = "" }
+priv struct Rendered { value: str, width: u64 }
+priv fn web_url(url: str) -> bool {
+    if !url.starts_with("https://") && !url.starts_with("http://") { return false }
+    for c in url.chars() { if c <= 32 || c == 127 { return false } }
+    true
+}
+
+priv fn link_end(line: str, from: u64) -> u64 {
+    let depth: u64 = 0
+    for i in from..line.len() {
+        if line.byte(i) == 40 { depth += 1 }
+        if line.byte(i) == 41 {
+            if depth == 0 { return i }
+            depth -= 1
+        }
+    }
+    line.len()
+}
+
+priv fn inline_text(line: str, base: str, depth: u64 = 0) -> Vec<Piece> {
+    let result: Vec<Piece> = []
+    let at: u64 = 0
+    let start: u64 = 0
+    while at < line.len() {
+        let b = line.byte(at)
+        let next = line.next_grapheme(at)
+        if b != 42 && b != 96 && b != 91 && b != 95 && b != 126 { at = next; continue }
+        let mark = line[at..next].clone()
+        if next < line.len() && line.byte(next) == b && b != 91 { mark.push(line[at..next]) }
+        if (b == 95 && at > 0 && line.byte(at-1) != 32) || (b == 126 && mark.len() < 2) { at = next; continue }
+        let from = at + mark.len()
+        let sep = if b == 91 { "](" } else { mark.clone() }
+        let end = line.find_from(sep,from) ?? line.len()
+        if end == line.len() || end == from { at = from; continue }
+        let after = end + sep.len()
+        let style = if b == 96 { ROSE } else if b == 126 { "$MUTED\x1b[9m" } else if mark.len() == 2 { "$LIGHT\x1b[1m" } else { "$ROSE\x1b[3m" }
+        let close = ""
+        if b == 91 {
+            let stop = link_end(line,after)
+            if stop == line.len() { at = next; continue }
+            let url = line[after..stop].clone()
+            style = "$base$ROSE\x1b[4m"
+            if web_url(url) {
+                style.push("\x1b]8;;$url\x1b\\")
+                close = "\x1b]8;;\x1b\\"
+            }
+            after = stop + 1
+        }
+        if at > start { result.push(Piece { value: line[start..at].clone(), style: base.clone() }) }
+        let inner = line[from..end].clone()
+        if b != 96 && b != 91 && depth < 8 {
+            for part in inline_text(inner,"$base$style",depth+1) { result.push(part.clone()) }
+        } else {
+            result.push(Piece { value: inner.clone(), style: style.clone(), close: close.clone() })
+        }
+        at = after
+        start = after
+    }
+    if start < line.len() { result.push(Piece { value: line[start..].clone(), style: base.clone() }) }
+    result
+}
+
+priv fn wrap_md(line: str, width: u64, base: str, code: bool) -> Vec<Rendered> {
+    let pieces: Vec<Piece> = if code { [Piece { value: line.clone(), style: base.clone() }] } else { inline_text(line, base) }
+    let rows: Vec<Rendered> = []
+    let text = ""
+    let used: u64 = 0
+    for part in pieces {
+        let at: u64 = 0
+        while at < part.value.len() {
+            let begin = at
+            let size: u64 = 0
+            let split = at
+            let saved: u64 = 0
+            while at < part.value.len() {
+                let end = part.value.next_grapheme(at)
+                let n = std.text.grapheme_width(part.value[at..end])
+                if used + size + n > width { break }
+                size += n
+                if part.value.byte(at) == 32 { split = end; saved = size }
+                at = end
+            }
+            if at < part.value.len() && !code {
+                if split > begin { at = split; size = saved }
+                else if used > 0 { at = begin; size = 0 }
+            }
+            if at > begin {
+                text.push("${part.style}${part.value[begin..at]}${part.close}\x1b[22;23;24;29m")
+                used += size
+            }
+            if at < part.value.len() {
+                rows.push(Rendered { value: text.clone(), width: used })
+                used = 0
+                text = ""
+            }
+        }
+    }
+    rows.push(Rendered { value: text.clone(), width: used })
+    rows
+}
+
+priv fn cells(line: str) -> Vec<str> {
+    let parts = line.trim().split("|")
+    let result: Vec<str> = []
+    for i in 0..parts.len() {
+        if (i == 0 || i + 1 == parts.len()) && parts[i].is_empty() { continue }
+        result.push(parts[i].trim())
+    }
+    result
+}
+priv fn separator(line: str) -> bool {
+    if !line.contains("|") || !line.contains("---") { return false }
+    for c in line.chars() { if c != 124 && c != 45 && c != 58 && c != 32 { return false } }
+    true
+}
+priv fn table(mut out: Vec<str>, lines: Vec<str>, begin: u64, end: u64, width: u64) {
+    let headers = cells(lines[begin])
+    let count = headers.len()
+    if count == 0 { return }
+    let stacked = count * 10 > width
+    let cell = if stacked { width } else { (width - 3 * (count - 1)) / count }
+    for j in begin..end {
+        if j == begin+1 || (stacked && j == begin) { continue }
+        let values = cells(lines[j])
+        let columns: Vec<Vec<Rendered>> = []
+        let height: u64 = 1
+        for i in 0..count {
+            let val = if i < values.len() { values[i].clone() } else { "" }
+            if stacked {
+                for row in wrap_md("**${headers[i]}**  $val",width,LIGHT,false) { out.push(row.value.clone()) }
+            } else {
+                let wrapped = wrap_md(val,cell,if j == begin { "$ROSE\x1b[1m" } else { LIGHT },false)
+                if wrapped.len() > height { height = wrapped.len() }
+                columns.push(move wrapped)
+            }
+        }
+        if !stacked {
+            for y in 0..height {
+                let row = ""
+                for i in 0..count {
+                    if i > 0 { row.push("$MUTED │ ") }
+                    if y < columns[i].len() {
+                        row.push(columns[i][y].value)
+                        row.push(" ".repeat(cell - columns[i][y].width))
+                    } else { row.push(" ".repeat(cell)) }
+                }
+                out.push(move row)
+            }
+        }
+        if j == begin || stacked { out.push("$MUTED${rule(width)}") }
+    }
+}
+priv fn rule(width: u64) -> str { "─".repeat(width) }
+priv fn markdown(mut out: Vec<str>, body: str, width: u64) {
+    let lines = body.split("\n")
+    let fence = ""
+    let j: u64 = 0
+    while j < lines.len() {
+        let line = lines[j].clone()
+        j += 1
+        if !fence.is_empty() {
+            if line.starts_with(fence) { fence = ""; continue }
+            for row in wrap_md(line,width-2,ROSE,true) { out.push("$RED│ ${row.value}") }
+            continue
+        }
+        if line.starts_with("\x60\x60\x60") || line.starts_with("~~~") {
+            fence = line[0..3].clone()
+            out.push("$RED╭ ${fit(line[3..].clone(),width-2)}")
+            continue
+        }
+        if line.contains("|") && j < lines.len() && separator(lines[j]) {
+            let begin = j-1
+            j += 1
+            while j < lines.len() && lines[j].contains("|") { j += 1 }
+            table(mut out, lines,begin,j,width)
+            continue
+        }
+        if line == "---" || line == "***" { out.push("$MUTED${rule(width)}"); continue }
+        let base = LIGHT
+        let prefix = ""
+        let trimmed = line.trim()
+        if line.starts_with("#") {
+            let at: u64 = 0
+            while at < line.len() && line.byte(at) == 35 { at += 1 }
+            if at < line.len() && line.byte(at) == 32 {
+                base = "$ROSE\x1b[1m"
+                line = line[at+1..].clone()
+            }
+        } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+            prefix = "• "
+            line = trimmed[2..].clone()
+        } else if line.starts_with("> ") {
+            prefix = "│ "
+            line = line[2..].clone()
+            base = MUTED
+        }
+        for row in wrap_md(line,width-prefix.str_width(),base,false) {
+            out.push("$RED$prefix${row.value}")
+            if prefix == "• " { prefix = "  " }
+        }
+    }
+}
+
+test "Markdown styling, links, tables and literal code" {
+    let lines: Vec<str> = []
+    markdown(mut lines,"- **Bold** and [link](https://example.com)\n| A | B |\n|---|---|\n| wide | 123456789012345678901 |\n~~~\n**literal**\n~~~",32)
+    let result = std.text.join(lines,"\n")
+    assert !result.contains("**Bold**")
+    assert result.contains("\x1b]8;;https://example.com")
+    assert result.contains(" │ ")
+    assert result.contains("**literal**")
+}
+
+test "links nested in bold survive layout and mouse hit testing" {
+    let s = demo()
+    s.threads[0].history = [Message { role: "assistant", body: "**1. Review [#42](https://example.com/pull/42)**\n**2. See [ABC-123](https://example.com/a(b))**" }]
+    let text = frame(mut s,152,42)
+    assert text.contains("#42") && !text.contains("](")
+    assert s.links.len()==2
+    assert s.links[1].url=="https://example.com/a(b)"
+    let x = s.links[0].start
+    let y = s.links[0].row
+    assert click(mut s,"\x1b[<0;$x;${y}M",152,42)=="link:https://example.com/pull/42"
+    let wrapped = wrap_md("**[one two three](https://example.com)**",6,LIGHT,false)
+    assert wrapped.len() == 3
+    for r in wrapped { assert r.value.contains("https://example.com") }
+}

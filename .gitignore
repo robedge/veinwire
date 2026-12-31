@@ -1,0 +1,9 @@
+/pulse-ui
+/pulse-next
+/.pulse-lan
+/.blood/
+.DS_Store
+.env
+.env.*
+*.sqlite*
+*.log

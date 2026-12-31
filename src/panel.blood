@@ -1,0 +1,124 @@
+namespace pulse
+
+priv struct Detail { text: str, action: str = "" }
+priv fn details(mut s: State) needs { std.sys.Process } {
+    let id = s.threads[s.selected].id.replace("'", "''")
+    let sql = "SELECT json_object('project',p.title,'path',coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),'branch',json_extract(t.payload_json,'$.branch'),'prs',json_extract(t.payload_json,'$.pullRequests'),'issues',json_extract(t.payload_json,'$.issues'),'parent',json_extract(t.payload_json,'$.lineage.parentThreadId'),'children',(SELECT json_group_array(thread_id) FROM orchestration_v2_projection_threads WHERE json_extract(payload_json,'$.lineage.parentThreadId')='$id' AND deleted_at IS NULL)) FROM orchestration_v2_projection_threads t JOIN projection_projects p ON t.project_id=p.project_id WHERE t.thread_id='$id';"
+    let .Some(raw) = db_read(s, sql) else { return }
+    s.info = parse_info(s, raw) ?? []
+}
+priv fn parse_info(s: State, raw: str) -> Vec<Detail> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let project = clean(root.str_or("project","Workspace")?)
+    let path = root.str_or("path","")?
+    let branch = clean(root.opt_str("branch")? ?? "Local workspace")
+    let rows: Vec<Detail> = [Detail { text: "◈ $project" }, Detail { text: "↗ Open in Cursor", action: "cursor:$path" }, Detail { text: "  $branch" }]
+    if root.opt_field("prs")? is .Some(raw_prs) { let prs = raw_prs;
+        let first = true
+        while prs.next_elem()? is .Some(pr) {
+            if first { rows.push(Detail { text: "─ Pull requests" }); first = false }
+            let num = pr.u64_or("number",0)?
+            let url = pr.str_or("url","")?
+            let title = if pr.opt_field("snapshot")? is .Some(snap) { clean(snap.str_or("title","")?) } else { "" }
+            let state = if pr.opt_field("snapshot")? is .Some(snap) { clean(snap.str_or("state","")?) } else { "" }
+            rows.push(Detail { text: "↗ #$num  $state", action: url.clone() })
+            if !title.is_empty() { rows.push(Detail { text: "  $title", action: url.clone() }) }
+        }
+    }
+    if root.opt_field("issues")? is .Some(raw_issues) { let issues = raw_issues;
+        let first = true
+        while issues.next_elem()? is .Some(issue) {
+            if first { rows.push(Detail { text: "─ Issues" }); first = false }
+            let key = clean(issue.str_or("displayKey","Issue") ?? "Issue")
+            let title = clean(issue.str_or("title","") ?? "")
+            rows.push(Detail { text: "↗ $key  $title", action: issue.str_or("url","") ?? "" })
+        }
+    }
+    let parent = root.opt_str("parent")? ?? ""
+    rows.push(Detail { text: "─ Lineage" })
+    let mut_count: u64 = 0
+    for j in 0..s.threads.len() {
+        if s.threads[j].id == parent {
+            rows.push(Detail { text: "↑ ${s.threads[j].title}", action: "select:$j" })
+            mut_count += 1
+        }
+    }
+    if mut_count == 0 { rows.push(Detail { text: "Root thread" }) }
+    rows.push(Detail { text: "─ Side chats" })
+    let children = root.field("children")?
+    let count: u64 = 0
+    while children.next_elem()? is .Some(child) {
+        let id = child.as_str()?
+        for j in 0..s.threads.len() {
+            if s.threads[j].id == id {
+                rows.push(Detail { text: "↳ ${s.threads[j].title}", action: "select:$j" })
+                count += 1
+            }
+        }
+    }
+    if count == 0 { rows.push(Detail { text: "None" }) }
+    rows
+}
+
+priv fn shift_info(mut s: State, up: bool,d: Layout) {
+    if up && s.offset > 0 { s.offset -= 1 }
+    if !up && s.offset+d.info < context_rows(s,d).len() { s.offset += 1 }
+}
+
+priv fn detail_action(mut s: State, y: u64) needs { std.sys.Process, std.sys.Stdio } {
+    if y == 1 { s.panel = false; return }
+    if y < 3 || y - 3 >= s.info.len() { return }
+    let action = s.info[y - 3].action.clone()
+    if action.starts_with("select:") {
+        let ix = std.num.parse_u64(action[7..]) ?? s.threads.len()
+        if ix < s.threads.len() { open_thread(mut s, ix) }
+        return
+    }
+    if s.demo { return }
+    let editor = action.starts_with("cursor:/")
+    if !editor && !action.starts_with("https://") { return }
+    launch_target(mut s,action,editor)
+}
+
+priv fn launch_target(mut s: State, action: str, editor: bool) needs { std.sys.Process } {
+    let cmd = std.sys.command(if editor { "cursor" } else { "/usr/bin/open" })
+    cmd.args = if editor { [action[7..].clone()] } else { [action.clone()] }
+    cmd.timeout_ns = 4000000000
+    let _ = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } => { s.notice = "Could not open link"; return }, std.sys.Nonzero { .. } => { s.notice = "Could not open link"; return } }
+}
+
+priv fn meter(name: str, value: u64) -> str {
+    let n = if value >= 100 { 8 } else { value * 8 / 100 }
+    let bar = "━".repeat(n)
+    let rest = "─".repeat(8 - n)
+    "${fit(name,7)}$bar$rest  $value%"
+}
+
+priv fn resources() -> Vec<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "export LC_ALL=C; /usr/bin/top -l 1 -n 0 | /usr/bin/awk '/CPU usage/ {print \"CPU \" int(100-$$7)} /PhysMem/ {a=$$2;b=$$8;if(a~/G/)a*=1024;if(b~/G/)b*=1024;if(a+b>0) print \"Memory \" int(100*a/(a+b))}'; /bin/df -k / | /usr/bin/awk 'NR==2 {print \"Disk \" int(100*(1-$$4/$$2))}'"]
+    cmd.timeout_ns = 1500000000
+    let out = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } => { return [] }, std.sys.Nonzero { .. } => { return [] } }
+    let rows: Vec<str> = []
+    for line in out.stdout.lines() {
+        let fields = line.split(" ")
+        if fields.len() == 2 { rows.push(meter(clean(fields[0]),std.num.parse_u64(fields[1]) ?? 0)) }
+    }
+    rows
+}
+
+priv fn quotas(raw: str) -> Vec<Detail> fails { std.json.Bad } {
+    let accounts = std.json.Cursor.new(raw).field("accounts")?
+    let rows: Vec<Detail> = []
+    while accounts.next_elem()? is .Some(account) {
+        let .Some(limits) = account.opt_field("limits")? else { continue }
+        let windows = limits.field("windows")?
+        rows.push(Detail { text: clean(account.str_or("displayName","Provider")?) })
+        while windows.next_elem()? is .Some(item) {
+            let label = clean(item.str_or("label","Usage")?)
+            let value = item.u64_or("usedPercent",0) ?? 0
+            rows.push(Detail { text: meter(label, value) })
+        }
+    }
+    rows
+}

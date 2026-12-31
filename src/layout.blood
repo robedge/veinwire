@@ -1,0 +1,157 @@
+namespace pulse
+
+@derive(Copy)
+priv struct Layout {
+    left: u64, center: u64, right: u64, h: u64,
+    head: u64, tail: u64, margin: u64, feed: u64,
+    nav: u64, foot: u64, info: u64, editor: u64,
+}
+
+priv fn layout(s: State,w: u64,h: u64) -> Layout {
+    let left: u64 = if w < 84 { 20 } else if w < 112 { 26 } else if w < 135 { 29 } else { smaller(44,w/4) }
+    let right: u64 = if !s.panel || w < 112 { 0 } else { smaller(39, 28+(w-112)/5) }
+    let center = w-left-right
+    let head: u64 = if h >= 24 { 4 } else { 2 }
+    let tail: u64 = if h >= 32 { 10 } else if h >= 24 { 8 } else { 6 }
+    let foot: u64 = if h >= 24 { 3 } else { 1 }
+    let margin: u64 = if center >= 112 { (center-100)/2 } else if center >= 70 { 4 } else { 2 }
+    Layout { left, center, right, h, head, tail, margin, feed: h-head-tail,
+        nav: h-head-foot, foot, info: h-head-if h >= 24 { 8 } else { 4 },
+        editor: if tail == 10 { 4 } else { 3 } }
+}
+
+priv fn badge(mut line: Band, label: str, value: str, width: u64, color: u32) {
+    add(mut line,clip_label(label,width-value.str_width()),color,true)
+    add(mut line,value,SOFT)
+}
+
+priv fn nav_pane(s: State, d: Layout, rows: Vec<Row>, shown: Vec<u64>) -> Pane {
+    let w = d.left
+    let pane = Pane { width: w, bg: RAIL }
+    if d.head == 4 { blank(mut pane) }
+    let brand = Band { bg: RAIL }
+    add(mut brand,"  ◢◤ ",BLOOD,true)
+    add(mut brand,"PULSE",WHITE,true)
+    let mode = if s.demo { "DEMO" } else if s.hosted { "HOST" } else if s.connected { "LIVE" } else { "T3" }
+    add(mut brand," ".repeat(w-14-mode.len()),SUBTLE)
+    add(mut brand,"● ",if s.connected { GREEN } else { CORAL })
+    add(mut brand,mode,SOFT)
+    pane.bands.push(move brand)
+    if d.head == 4 {
+        let count = visible_count(s)
+        let label = if s.include_secondary { "All chats" } else { "Threads" }
+        single(mut pane,"$label  $count",SUBTLE)
+    }
+    divider(mut pane)
+    for j in 0..shown.len() {
+        if !s.menu.is_empty() { pane.bands.push(menu_row(s,d,j)); continue }
+        let ix = shown[j]
+        if ix >= rows.len() { blank(mut pane); continue }
+        let row = rows[ix]
+        let heading = row.index == s.threads.len()
+        let selected = if heading { !row.key.is_empty() && s.focus == row.key } else { s.focus.is_empty() && row.index == s.selected }
+        let bg = if selected { TINT } else { RAIL }
+        let line = Band { bg }
+        add(mut line,if selected { "▌ " } else { "  " },BLOOD)
+        if heading {
+            let is_section = row.key.is_empty() || row.key == "settled"
+            let label = if row.key == "settled" { if s.expanded { "▾ Settled" } else { "▸ Settled" } } else { row.name.clone() }
+            let color = if selected { WHITE } else if is_section { SUBTLE } else { TEXT }
+            let tag = "  ${row.count}"
+            badge(mut line,label,tag,w-4,color)
+        } else {
+            let thread = s.threads[row.index]
+            let indent: u64 = if thread.group.is_empty() { 0 } else { 2 }
+            let meta = j>0 && shown[j-1]==ix
+            let working = section(thread) == 1
+            let mark = if meta { "  " } else if working { "● " } else if thread.status == "failed" { "! " } else if selected { "› " } else { "· " }
+            let color = if working { GOLD } else if thread.status == "failed" { CORAL } else { SUBTLE }
+            add(mut line," ".repeat(indent),color)
+            add(mut line,mark,color)
+            let title = if thread.title.is_empty() { "Untitled" } else { thread.title.clone() }
+            if meta {
+                let name = if thread.project_name.is_empty() { thread.status.clone() } else { thread.project_name.clone() }
+                add(mut line,clip_label(name,w-6-indent),if selected { PINK } else { SUBTLE })
+            } else {
+                add(mut line,clip_label(title,w-8-indent),if selected { WHITE } else { TEXT },selected)
+                add(mut line," ⋯",if selected { PINK } else { SUBTLE })
+            }
+        }
+        add(mut line,"  ",SOFT)
+        pane.bands.push(move line)
+    }
+    if d.foot == 3 { divider(mut pane) }
+    let actions = Band { bg: RAIL }
+    add(mut actions,if s.menu.is_empty() { "  + New" } else { "  ‹ Esc" },CORAL,true)
+    let reload = if !s.menu.is_empty() { "↑↓  ↵" } else if w < 23 { "↻ Sync" } else { "↻ Refresh" }
+    add(mut actions," ".repeat(w-9-reload.str_width()),SUBTLE)
+    add(mut actions,reload,SOFT)
+    pane.bands.push(move actions)
+    if d.foot == 3 { blank(mut pane) }
+    pane
+}
+
+priv fn context_rows(s: State, d: Layout) -> Vec<u64> {
+    let result: Vec<u64> = []
+    for i in 0..s.info.len() {
+        if d.h >= 24 && i > 0 && (s.info[i].text.starts_with("─ ") || i == 3) { result.push(s.info.len()) }
+        result.push(i)
+    }
+    result
+}
+priv fn context_pane(s: State, d: Layout) -> Pane {
+    let w = d.right
+    let pane = Pane { width: w, bg: RAIL }
+    if w == 0 { return pane }
+    if d.head == 4 { blank(mut pane) }
+    let title = Band { bg: RAIL }
+    add(mut title,if s.usage_open { "  Usage    " } else { "  Workspace" },WHITE,true)
+    add(mut title," ".repeat(w-14),SUBTLE)
+    add(mut title,"×",SOFT)
+    pane.bands.push(move title)
+    if d.head == 4 { single(mut pane,if s.demo { "Offline preview" } else { "Local environment" },SUBTLE) }
+    divider(mut pane)
+    let rows = context_rows(s,d)
+    for j in 0..d.info {
+        let y = s.offset+j
+        if rows.is_empty() && j == 0 { single(mut pane,"No thread selected",SOFT); continue }
+        if y >= rows.len() || rows[y] >= s.info.len() { blank(mut pane); continue }
+        let ix = rows[y]
+        let detail = s.info[ix]
+        let title_row = detail.text.starts_with("─ ")
+        let link = !detail.action.is_empty()
+        let color = if title_row { SUBTLE } else if ix == 0 { WHITE } else if link { PINK } else { SOFT }
+        let text = if title_row { detail.text[4..].clone() } else { detail.text.clone() }
+        single(mut pane,text,color,title_row || ix == 0)
+    }
+    if d.head == 4 { divider(mut pane) }
+    let usage = Band { bg: RAIL }
+    let button = if s.usage_open { "  ‹ Back to workspace" } else { "  Provider usage" }
+    add(mut usage,button,if s.usage_open { PINK } else { TEXT },true)
+    add(mut usage," ".repeat(w-button.str_width()-5),SOFT)
+    add(mut usage,"[u]",SUBTLE)
+    pane.bands.push(move usage)
+    if d.head == 4 {
+        blank(mut pane)
+        single(mut pane,"SYSTEM",SUBTLE,true)
+    }
+    for j in 0..3 {
+        if j >= s.stats.len() { blank(mut pane); continue }
+        let stat = s.stats[j]
+        let label = if stat.len() >= 7 { stat[0..7].clone() } else { stat.clone() }
+        let bits = stat.split(" ")
+        let pct = bits[bits.len()-1].clone()
+        let val = smaller(100,std.num.parse_u64(pct.replace("%","")) ?? 0)
+        let steps = w-17
+        let fill = (val*steps+50)/100
+        let line = Band { bg: RAIL }
+        add(mut line,"  $label ",SOFT)
+        add(mut line,"━".repeat(fill),if val>85 { CORAL } else { PINK })
+        add(mut line,"─".repeat(steps-fill),EDGE)
+        add(mut line," ".repeat(5-smaller(5,pct.len())),SOFT)
+        add(mut line,pct,TEXT)
+        pane.bands.push(move line)
+    }
+    if d.head == 4 { blank(mut pane) }
+    pane
+}

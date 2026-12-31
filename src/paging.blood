@@ -1,0 +1,144 @@
+namespace pulse
+
+priv const PAGE: u64 = 100
+priv struct Boundary { at: str = "", seq: u64 = 0 }
+priv fn boundary(raw: str) -> Boundary fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    Boundary { at: root.opt_str("before")? ?? "", seq: root.opt_u64("seq")? ?? 0 }
+}
+
+// The lookahead row is inclusive for older pages, exclusive for live updates.
+priv fn query(thread: str, previous: str, cursor: Boundary = Boundary {}, full: bool = true, older: bool = false) -> str {
+    let id = thread.replace("'", "''")
+    let stamp = previous.replace("'", "''")
+    let at = cursor.at.replace("'","''")
+    let seq = cursor.seq
+    let op = if older { "<=" } else { ">" }
+    let bound = if at.is_empty() { "" } else { " AND (created_at,rowid*2) $op ('$at',$seq)" }
+    let limit = if older || at.is_empty() { "LIMIT ${PAGE+1}" } else { "" }
+    let sql = "WITH recent AS MATERIALIZED (SELECT created_at AS at,rowid*2 AS seq,run_id,role,updated_at,streaming,payload_json FROM orchestration_v2_projection_messages WHERE thread_id='$id'$bound ORDER BY created_at DESC,rowid DESC $limit), "
+    sql.push("latest AS (SELECT run_id,status FROM orchestration_v2_projection_runs WHERE thread_id='$id' ORDER BY ordinal DESC LIMIT 1), ")
+    if full {
+        sql.push("background AS (SELECT json_extract(b.value,'$.itemId') AS item,json_extract(b.value,'$.description') AS label FROM orchestration_v2_projection_threads t JOIN orchestration_v2_projection_provider_threads pt ON pt.provider_thread_id=t.active_provider_thread_id JOIN json_each(pt.payload_json,'$.pendingBackgroundTasks') b WHERE t.thread_id='$id'), ")
+    } else { sql.push("background AS (SELECT NULL AS item WHERE 0), ") }
+    sql.push("state AS (SELECT CASE WHEN (SELECT status FROM latest) IN ('running','queued','starting','preparing') THEN (SELECT status FROM latest) WHEN EXISTS(SELECT 1 FROM background) THEN 'waiting' ELSE coalesce((SELECT status FROM latest),'idle') END AS phase,coalesce(max(streaming),0) AS writing, ")
+    sql.push("count(*) || ':' || coalesce(max(seq),0) || ':' || coalesce(max(updated_at),'') || ':' || coalesce(sum(CASE WHEN streaming THEN length(cast(payload_json AS blob)) ELSE 0 END),0) AS stamp FROM recent), ")
+    sql.push("version AS (SELECT phase,writing,phase || writing || ':' || state.stamp AS tag FROM state), ")
+    sql.push("events AS (SELECT at,seq,run_id,role,json_extract(payload_json,'$.text') AS body FROM recent ")
+    if full {
+        // Keep turn-only messages. Even sequence numbers belong to the message table.
+        let date = "coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at)"
+        sql.push("UNION ALL SELECT $date,i.ordinal*2+1,i.run_id,CASE WHEN i.type='user_message' THEN 'user' ELSE 'assistant' END,json_extract(i.payload_json,'$.text') ")
+        sql.push("FROM orchestration_v2_projection_turn_items i WHERE i.thread_id='$id' AND i.type IN ('user_message','assistant_message') AND json_valid(i.payload_json) AND (SELECT tag FROM version)!='$stamp' AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.message_id=json_extract(i.payload_json,'$.messageId') AND m.thread_id='$id') ")
+        if !at.is_empty() { sql.push("AND ($date,i.ordinal*2+1) $op ('$at',$seq) ") }
+    }
+    sql.push("), page AS MATERIALIZED (SELECT * FROM events ORDER BY at DESC,seq DESC $limit), ")
+    if full && !older {
+        sql.push("foreground AS (SELECT coalesce(json_extract(payload_json,'$.description'),json_extract(payload_json,'$.title'),replace(type,'_',' ')) AS label, ")
+        sql.push("status,cast(max(0,(julianday('now')-julianday(json_extract(payload_json,'$.startedAt')))*86400) AS integer) AS elapsed ")
+        sql.push("FROM orchestration_v2_projection_turn_items WHERE thread_id='$id' AND run_id=(SELECT run_id FROM latest) AND (SELECT phase FROM state) IN ('running','queued','starting','preparing','waiting') AND status IN ('waiting','running','pending','completed') AND type NOT IN ('reasoning','checkpoint','assistant_message','user_message') ")
+        sql.push("ORDER BY updated_at DESC,ordinal DESC LIMIT 1), ")
+        sql.push("pending AS (SELECT * FROM foreground UNION ALL SELECT coalesce(b.label,'Background task') AS label,'Waiting' AS status,cast(max(0,(julianday('now')-julianday(json_extract(i.payload_json,'$.startedAt')))*86400) AS integer) AS elapsed FROM background b LEFT JOIN orchestration_v2_projection_turn_items i ON i.turn_item_id=b.item LIMIT 1), ")
+    } else { sql.push("pending AS (SELECT NULL AS status,NULL AS label,NULL AS elapsed WHERE 0), ") }
+    sql.push("edge AS (SELECT at,seq FROM page ORDER BY at DESC,seq DESC LIMIT 1 OFFSET $PAGE) ")
+    sql.push("SELECT json_object('status',phase,'writing',writing,'tag',tag,'task',(SELECT CASE status WHEN 'completed' THEN 'Done' WHEN 'running' THEN 'Running' ELSE status END || ' · ' || label FROM pending),'seconds',(SELECT elapsed FROM pending), ")
+    sql.push("'before',(SELECT cast(at AS text) FROM edge),'seq',(SELECT seq FROM edge),")
+    let take = if limit.is_empty() { "" } else { "LIMIT $PAGE" }
+    sql.push("'messages',json(CASE WHEN tag='$stamp' THEN '[]' ELSE (SELECT json_group_array(json_object('role',role,'runId',run_id,'text',coalesce(body,''))) FROM (SELECT * FROM (SELECT * FROM page ORDER BY at DESC,seq DESC $take) ORDER BY at,seq)) END)) ")
+    sql.push("FROM version WHERE EXISTS (SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id='$id'); ")
+    sql
+}
+
+// Pages are stored newest first; lines within each page run oldest first.
+priv struct HistoryPage { history: Vec<Message>, width: u64, lines: Vec<str> }
+
+priv fn append_page(mut s: State,raw: str,width: u64) fails { std.json.Bad } {
+    let next = boundary(raw)?
+    let history = messages(raw)?
+    let run = ""
+    if !s.older.is_empty() {
+        let first = s.older[s.older.len()-1].history[0]
+        if first.role == "assistant" { run = first.run.clone() }
+    } else if !s.threads[s.selected].history.is_empty() {
+        let first = s.threads[s.selected].history[0]
+        if first.role == "assistant" { run = first.run.clone() }
+    }
+    if !run.is_empty() && !history.is_empty() {
+        let last = history[history.len()-1]
+        if last.role == "assistant" && last.run == run { let _ = history.pop() ?? Message { role: "", body: "" } }
+    }
+    s.before = move next
+    if history.is_empty() { return }
+    let lines: Vec<str> = []
+    render_messages(mut lines,history,width)
+    s.past_lines += lines.len()
+    s.older.push(HistoryPage { history: move history, width, lines: move lines })
+}
+
+priv fn fetch_older(mut s: State,d: Layout) needs { std.sys.Process, std.sys.Stdio } {
+    s.want_older = false
+    if s.picker || s.demo || s.selected >= s.threads.len() { return }
+    if !s.paged && !s.before.at.is_empty() {
+        s.anchor = s.before.clone()
+        s.paged = true
+    }
+    if s.past_lines+s.cached.len() > s.scroll+d.feed*2 { return }
+    if s.cli_limit > 0 && !s.connected {
+        let i = s.selected
+        let limit = s.cli_limit+PAGE
+        snapshot(mut s,i,limit)
+        return
+    }
+    if s.before.at.is_empty() { return }
+    let id = s.threads[s.selected].id.clone()
+    let raw = db_read(s,query(id,"",s.before,true,true)) ?? db_read(s,query(id,"",s.before,false,true)) ?? ""
+    append_page(mut s,raw,message_width(d)) catch { std.json.Bad { .. } => { s.notice = "Could not load older messages. Scroll up to retry." } }
+}
+
+priv fn resize_history(mut s: State,width: u64) {
+    s.past_lines = 0
+    for i in 0..s.older.len() {
+        if s.older[i].width != width {
+            let lines: Vec<str> = []
+            render_messages(mut lines,s.older[i].history,width)
+            s.older[i].lines = move lines
+            s.older[i].width = width
+        }
+        s.past_lines += s.older[i].lines.len()
+    }
+}
+
+priv fn history_line(s: State, pos: u64, past: u64) -> str {
+    if pos >= past { return s.cached[pos-past].clone() }
+    let end = past
+    for page in s.older {
+        end -= page.lines.len()
+        if pos >= end { return page.lines[pos-end].clone() }
+    }
+    ""
+}
+
+priv fn raw_count(raw: str) -> u64 {
+    let items = std.json.Cursor.new(raw).field("messages") ?? { return 0 }
+    let count: u64 = 0
+    while (items.next_elem() ?? .None) is .Some(_) { count += 1 }
+    count
+}
+
+test "history pages preserve the reading position and merge split progress" {
+    let s = State { threads: [Thread { id: "a", title: "Page", history: [
+        Message { role: "assistant", body: "Answer", run: "R" },
+        Message { role: "user", body: "Question" }
+    ] }] }
+    let page = "{\"before\":\"2026-01-01\",\"seq\":12,\"messages\":[{\"role\":\"user\",\"text\":\"First\"},{\"role\":\"assistant\",\"runId\":\"R\",\"text\":\"Progress\"}]}"
+    assert raw_count(page) == 2
+    s.scroll = 4
+    append_page(mut s,page,60)?
+    assert s.scroll == 4 && s.older[0].history.len() == 1
+    assert s.before.seq == 12 && s.older[0].history[0].body == "First"
+    append_page(mut s,"{\"messages\":[{\"role\":\"user\",\"text\":\"Earlier\"}]}",60)?
+    assert s.before.at.is_empty()
+    assert history_line(s,1,s.past_lines).contains("Earlier")
+    assert history_line(s,4,s.past_lines).contains("First")
+    assert query("t","").contains("LIMIT 101")
+}

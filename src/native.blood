@@ -1,0 +1,154 @@
+namespace pulse
+
+// Palette uses 24-bit sRGB. Every text run is measured in terminal cells.
+priv const BASE: u32 = 0x0e0e11
+priv const RAIL: u32 = 0x16161b
+priv const FIELD: u32 = 0x1d1d24
+priv const EDGE: u32 = 0x35353f
+priv const SUBTLE: u32 = 0x7f808c
+priv const SOFT: u32 = 0xadaeb9
+priv const TEXT: u32 = 0xe4e2e2
+priv const WHITE: u32 = 0xfff6f2
+priv const BLOOD: u32 = 0xff4258
+priv const CORAL: u32 = 0xff7888
+priv const PINK: u32 = 0xffacbf
+priv const TINT: u32 = 0x391d28
+priv const GREEN: u32 = 0x78d9b0
+priv const GOLD: u32 = 0xeab875
+priv const BLUE: u32 = 0x93c5ff
+
+priv struct Segment { value: str, style: tui.Style, link: str = "" }
+priv struct Band { bg: u32, spans: Vec<Segment> = [] }
+priv struct Pane { width: u64, bg: u32, bands: Vec<Band> = [] }
+priv struct Surface {
+    left: Pane, center: Pane, right: Pane,
+    caret: bool = false, cx: u64 = 0, cy: u64 = 0
+}
+
+priv fn clip_label(value: str, width: u64) -> str {
+    if width == 0 { return "" }
+    let text = terminal.sanitize(value).replace("\n"," ")
+    if text.str_width() <= width { return fit(text,width) }
+    let head = fit(text,width-1)
+    "$head…"
+}
+
+priv fn add(mut line: Band, value: str, fg: u32, bold: bool = false, bg: u32 = 0) {
+    let fill = if bg == 0 { line.bg } else { bg }
+    line.spans.push(Segment { value: terminal.sanitize(value).replace("\n"," "), style: .{ foreground: .hex(fg), background: .hex(fill), bold } })
+}
+
+priv fn blank(mut pane: Pane) { pane.bands.push(Band { bg: pane.bg }) }
+priv fn single(mut pane: Pane, value: str, color: u32, bold: bool = false, pad: u64 = 2) {
+    let line = Band { bg: pane.bg }
+    add(mut line," ".repeat(pad),color)
+    add(mut line,clip_label(value,pane.width-2*pad),color,bold)
+    pane.bands.push(move line)
+}
+priv fn divider(mut pane: Pane) {
+    single(mut pane,rule(pane.width-4),EDGE)
+}
+
+priv fn fixed(n: u64) -> tui.Sizing { .Fixed { cells: n.to_u16() } }
+
+priv fn draw_pane(pane: Pane, mut v: tui.View<u8>) {
+    v.col(tui.Box { width: fixed(pane.width), height: .Fill, background: .hex(pane.bg), clip: true }) { mut v =>
+        for line in pane.bands {
+            let style = tui.TextOptions { width: .Fill, height: fixed(1), background: .hex(line.bg) }
+            if line.spans.is_empty() { v.text(" ",style) }
+            else {
+                v.rich(style) { mut v =>
+                    for span in line.spans { v.span(span.value,span.style) }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw(page: Surface, mut v: tui.View<u8>) {
+    v.row(tui.Box { width: .Fill, height: .Fill, background: .hex(BASE) }) { mut v =>
+        draw_pane(page.left,mut v)
+        draw_pane(page.center,mut v)
+        if page.right.width > 0 { draw_pane(page.right,mut v) }
+    }
+}
+
+// Rich spans carry visual attributes. Attach OSC 8 targets to the painted cells
+// before the terminal encoder computes its delta, including wrapped links.
+priv fn attach_links(page: Surface, mut grid: terminal.Grid) {
+    let start = page.left.width
+    for y in 0..page.center.bands.len() {
+        if y >= grid.rows { break }
+        let x = start
+        for span in page.center.bands[y].spans {
+            let end = smaller(smaller(x + span.value.str_width(),start+page.center.width),grid.cols)
+            if !span.link.is_empty() && x < end {
+                let slot = terminal.link_slot(mut grid,span.link)
+                for j in x..end {
+                    let ix = y*grid.cols+j
+                    let a = grid.next_a.get(ix)
+                    grid.next_a.set(ix,a | (slot << ui.tokens.CELL_FLAGS_SHIFT))
+                }
+                terminal.mark_row_damaged(mut grid,y)
+            }
+            x = end
+        }
+    }
+}
+
+priv fn runtime(w: u64, h: u64) -> tui.Runtime<u8> {
+    let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false, osc8: true }
+    tui.Runtime.new<u8>(w.to_u16(),h.to_u16(),.Dark,caps,tui.RunConfig {})
+}
+
+priv fn paint(mut rt: tui.Runtime<u8>, page: Surface, now: u64) {
+    rt.paint_with_canvas(now, { mut v => draw(page,mut v) }, { _, _, mut _grid => () })
+    attach_links(page,mut rt.grid)
+    terminal.set_cursor(mut rt.grid,page.cx,page.cy,page.caret)
+    let _ = rt.commit()
+}
+
+// Only the Markdown renderer creates style sequences. Never forward raw escapes.
+priv fn rich_line(text: str, margin: u64) -> Band {
+    let line = Band { bg: BASE }
+    add(mut line," ".repeat(margin),TEXT)
+    let fg = TEXT
+    let bg = BASE
+    let bold = false
+    let italic = false
+    let strike = false
+    let under = false
+    let url = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\x1b",at) ?? text.len()
+        if end > at {
+            let value = terminal.sanitize(text[at..end].clone()).replace("\n"," ")
+            line.spans.push(Segment { value, link: url.clone(), style: .{ foreground: .hex(fg), background: .hex(bg), bold, italic, underline: under, strike } })
+        }
+        if end + 1 >= text.len() { break }
+        if text.byte(end+1) == 93 {
+            let stop = text.find_from("\x1b\\",end+2) ?? text.len()
+            if end+5 <= stop && text[end..end+5] == "\x1b]8;;" { url = text[end+5..stop].clone() }
+            at = stop + 2
+        } else {
+            let stop = text.find_from("m",end+2) ?? text.len()
+            if stop == text.len() { break }
+            let code = text[end..stop+1].clone()
+            if code == RED { fg = BLOOD }
+            else if code == ROSE { fg = PINK }
+            else if code == LIGHT { fg = TEXT }
+            else if code == MUTED { fg = SOFT }
+            else if code == ACTIVE { bg = TINT }
+            else if code == INK { bg = BASE }
+            else if code == "\x1b[1m" { bold = true }
+            else if code == "\x1b[3m" { italic = true }
+            else if code == "\x1b[4m" { under = true; fg = BLUE }
+            else if code == "\x1b[9m" { strike = true }
+            else if code == "\x1b[2m" { fg = SUBTLE }
+            else if code == "\x1b[22;23;24;29m" { bold = false; italic = false; under = false; strike = false }
+            at = stop + 1
+        }
+    }
+    line
+}

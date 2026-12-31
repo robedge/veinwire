@@ -1,0 +1,288 @@
+namespace pulse
+
+priv fn compose(mut s: State) {
+    s.focus = ""
+    s.composing = true
+    s.cursor = draft(s).len()
+    s.notice = ""
+}
+
+priv fn scroll_by(mut s: State, up: bool, step: u64) {
+    s.want_older = up
+    if up { s.scroll += step }
+    else if s.scroll > step { s.scroll -= step }
+    else { s.scroll = 0 }
+}
+
+priv fn click(mut s: State, key: str, w: u64, h: u64) -> str {
+    if !key.ends_with("M") { return "" }
+    let parts = key[3..key.len() - 1].clone().split(";")
+    if parts.len() != 3 { return "" }
+    let x = std.num.parse_u64(parts[1]) ?? 0
+    let y = std.num.parse_u64(parts[2]) ?? 0
+    let d = layout(s,w,h)
+    let l = d.left
+    let right = d.right
+    let edge = w - right
+    if parts[0] == "64" || parts[0] == "65" {
+        let up = parts[0] == "64"
+        if x <= l { return if up { "\x1b[A" } else { "\x1b[B" } }
+        if x > edge { shift_info(mut s,up,d); return "" }
+        scroll_by(mut s, up, 3)
+    }
+    if parts[0] != "0" { return "" }
+    if x > edge {
+        if y == d.head-2 && d.head>2 || y == 1 && d.head==2 { return if x >= w-4 { "detail:1" } else { "" } }
+        if y == h-if d.head==4 { 6 } else { 3 } { return "usage" }
+        if y > d.head && y <= d.head+d.info {
+            let rows = context_rows(s,d)
+            let j = y-d.head-1+s.offset
+            if j < rows.len() && rows[j] < s.info.len() { let at = rows[j]+3; return "detail:$at" }
+        }
+        return ""
+    }
+    if x <= l {
+        if y == h-d.foot/2 { return if x <= l/2 { "new" } else { "\x12" } }
+        if y > d.head && y <= d.head+d.nav {
+            let rows = sidebar(s)
+            let visible = nav_slots(mut s, rows,d.nav)
+            let j = visible[y-d.head-1]
+            if j < rows.len() {
+                if !rows[j].key.is_empty() { toggle(mut s, rows[j].key) }
+                else if rows[j].index < s.threads.len() { let ix = rows[j].index; return if x >= l-3 { "menu:$ix" } else { "select:$ix" } }
+            }
+        }
+        return ""
+    }
+    for hit in s.links {
+        if y == hit.row && x >= hit.start && x < hit.end { return "link:${hit.url}" }
+    }
+    if y == model_row(d) && x > l+d.margin && x<=edge-d.margin { return if x > edge-d.margin-10 && x<=edge-d.margin-2 { "\r" } else { "\x10" } }
+    if y >= editor_row(d) && y < model_row(d) { return "compose" }
+    ""
+}
+
+priv fn handle(mut s: State, key: str, w: u64, h: u64) needs { std.sys.Process, std.sys.Stdio } {
+    if !s.menu.is_empty() { if w>=64 && h>=14 { menu_key(mut s,key,layout(s,w,h)) }; return }
+    if s.grouping { group_key(mut s, key); return }
+    if !s.pasting && !s.composing && !s.picker && key == "g" && s.selected < s.threads.len() {
+        organize(mut s)
+        return
+    }
+    if s.picker { pick_key(mut s, key, w, h); return }
+    if key == "\x1b[201~" { s.pasting = false; return }
+    if w < 64 || h < 14 { return }
+    if key == "\x1b[200~" {
+        if !s.composing { compose(mut s) }
+        s.pasting = true
+        return
+    }
+    let k = if s.pasting { clean(key.replace("\r", "\n")) }
+        else if key.starts_with("\x1b[<") { click(mut s, key, w, h) }
+        else { key.clone() }
+    if k.is_empty() { return }
+    if !s.pasting {
+        if k == "\x10" || (!s.composing && k == "m") { s.pick = 0
+            let current = if s.selected < s.threads.len() { s.threads[s.selected].model.clone() } else { s.new_model.clone() }
+            let driver = if s.selected < s.threads.len() { s.threads[s.selected].provider.clone() } else { s.new_provider.clone() }
+            for j in 0..s.choices.len() {
+                if s.choices[j].model == current && s.choices[j].provider == driver { s.pick = j; break }
+            }
+            s.picker = true
+            return }
+        if key.starts_with("\x1b[<") && k.starts_with("link:") {
+            let url = k[5..].clone()
+            if web_url(url) && !s.demo { launch_target(mut s,url,false) }
+            return
+        }
+        if k.starts_with("detail:") { detail_action(mut s, std.num.parse_u64(k[7..]) ?? 0); return }
+        if k == "usage" || (!s.composing && (k == "u" || (s.usage_open && k == "\x1b"))) {
+            if s.usage_open {
+                s.info = std.mem.take(mut s.workspace)
+                s.usage_open = false
+            } else {
+                let extra: Vec<Detail> = []
+                if s.demo { extra.push(Detail { text: "Offline preview" }) }
+                else {
+                    let .Some(raw) = call(mut s, ["usage","limits"]) else { return }
+                    extra = quotas(raw) ?? []
+                }
+                if extra.is_empty() { extra.push(Detail { text: "No cached limits" }) }
+                s.workspace = std.mem.take(mut s.info)
+                s.info = move extra
+                s.usage_open = true
+            }
+            s.offset = 0
+            s.panel = true
+            return
+        }
+        if !s.composing && k == "a" {
+            s.include_secondary = !s.include_secondary
+            s.first = 0
+            s.old_first = 0
+            s.work_first = 0
+            s.focus = ""
+            s.notice = if s.include_secondary { "Including workflows and side chats · a to hide" } else { "" }
+            return
+        }
+        if !s.composing && k == "p" { s.panel = !s.panel; return }
+        if !s.composing && k == "s" { toggle(mut s, "settled"); return }
+        if !s.composing && !s.focus.is_empty() && k == "\r" { let key_id = s.focus.clone(); toggle(mut s, key_id); return }
+        if k == "\x1b" { s.composing = false; return }
+        if k == "compose" || (!s.composing && k == "i") { compose(mut s); return }
+        if k == "new" || k == "\x0e" || (!s.composing && k == "n") {
+            let options = projects(s) ?? []
+            if options.is_empty() { s.notice = "Project list unavailable"; return }
+            s.models = std.mem.take(mut s.choices)
+            s.choices = move options
+            s.choosing_project = true
+            s.picker = true
+            s.pick = 0
+            return
+        }
+        if k.starts_with("menu:") {
+            let ix = std.num.parse_u64(k[5..]) ?? s.threads.len()
+            if ix >= s.threads.len() { return }
+            if ix != s.selected { open_thread(mut s,ix) }
+            organize(mut s)
+            return
+        }
+        if k.starts_with("select:") {
+            let index = std.num.parse_u64(k[7..]) ?? 0
+            open_thread(mut s, index)
+            return
+        }
+        if k == "\x12" || (!s.composing && k == "r") {
+            let target = if s.selected < s.threads.len() { s.threads[s.selected].id.clone() } else { "" }
+            refresh(mut s, target)
+            return
+        }
+        if k == "\x1b[A" || k == "\x1b[B" { change(mut s, k == "\x1b[A"); return }
+        if k == "\x1b[F" || k == "\x1b[4~" { s.scroll = 0; return }
+        if k == "\x1b[5~" || k == "\x1b[6~" { scroll_by(mut s, k == "\x1b[5~", layout(s,w,h).feed-1); return }
+        if k == "\r" {
+            if s.composing { send(mut s) } else { compose(mut s) }
+            return
+        }
+    }
+    if !s.composing { return }
+    let d = draft(s)
+    let pos = s.cursor
+    if k == "\n" || k == "\x1b[13;2u" || k == "\x1b[27;2;13~" || k == "\x1b[13;2~" {
+        edit(mut s, "${d[0..pos]}\n${d[pos..]}")
+        s.cursor += 1
+        return
+    }
+    if k == "\x15" { edit(mut s, ""); s.cursor = 0; return }
+    if k == "\x01" { s.cursor = 0; return }
+    if k == "\x05" { s.cursor = d.len(); return }
+    if k == "\x1b[D" || k == "\x7f" || k == "\x08" {
+        if pos > 0 {
+            s.cursor = d.prev_grapheme(pos)
+            if k != "\x1b[D" { edit(mut s, "${d[0..s.cursor]}${d[pos..]}") }
+        }
+    } else if k == "\x1b[C" {
+        if pos < d.len() { s.cursor = d.next_grapheme(pos) }
+    } else if s.pasting || k.byte(0) >= 32 && k.byte(0) != 127 {
+        edit(mut s, "${d[0..pos]}$k${d[pos..]}")
+        s.cursor += k.len()
+    }
+}
+
+priv fn consume(mut s: State, data: str, w: u64, h: u64) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let at: u64 = 0
+    while at < data.len() {
+        let end = data.next_grapheme(at)
+        if data.byte(at) == 27 && end < data.len() && data.byte(end) == 91 {
+            end += 1
+            while end < data.len() && data.byte(end) < 64 { end += 1 }
+            if end < data.len() { end = data.next_grapheme(end) }
+        }
+        if s.pasting && data.byte(at) != 27 {
+            end = data.find_from("\x1b", at) ?? data.len()
+        }
+        let raw = data[at..end].clone()
+        let key = if s.pasting { raw.clone() } else { normalize(raw) }
+        if !s.pasting && (key == "\x11" || key == "\x03" || (!s.grouping && !s.picker && !s.composing && key == "q")) { return false }
+        handle(mut s, key, w, h)
+        at = end
+    }
+    true
+}
+
+priv fn demo() -> State {
+    State { project: "~/dev/orbit", demo: true, info: [
+        Detail { text: "◈ Orbit" }, Detail { text: "↗ Open in Cursor" }, Detail { text: "  perf/search" }, Detail { text: "─ Pull requests" }, Detail { text: "#42   Index updates" }, Detail { text: "─ Lineage" }, Detail { text: "Root thread" }, Detail { text: "─ Side chats" }, Detail { text: "↳ Palette for dark mode", action: "select:1" }
+    ], threads: [
+        Thread { id: "a", title: "Tune the search index", status: "completed", model: "project model", project_name: "Orbit", history: [
+            Message { role: "user", body: "Why does search slow down after the first keystroke?" },
+            Message { role: "assistant", body: "The input handler rebuilds the entire index on each change.\n\nI moved indexing to the file watcher. Keystrokes now query the cached index." },
+            Message { role: "user", body: "How does it perform with 12,000 files?" },
+            Message { role: "assistant", body: "**Median query time** dropped from 84 ms to 6 ms.\n\n| Index | Time |\n|---|---|\n| Rebuilt | 84 ms |\n| Cached | 6 ms |\n\n  +  18 tests passed\n  +  No stale results after a rename\n\nThe benchmark lives in \x60tests/search.blood\x60." }
+        ] },
+        Thread { id: "b", title: "Palette for dark mode", project_name: "Orbit", history: [Message { role: "assistant", body: "Try crimson for active rows and rose for warnings." }] },
+        Thread { id: "e", title: "Review tokenizer", group: "review", group_name: "Code review", project_name: "Orbit" },
+        Thread { id: "f", title: "Check file watcher", group: "review", group_name: "Code review", project_name: "Orbit" },
+        Thread { id: "g", title: "Keyboard shortcuts", project_name: "Workbench" },
+        Thread { id: "h", title: "Index memory usage", project_name: "Orbit" },
+        Thread { id: "d", title: "Index rebuilds", status: "running" },
+        Thread { id: "c", settled: true, title: "Trace gateway retries", status: "completed", history: [Message { role: "user", body: "Inspect the retry logs." }] }
+    ] }
+}
+
+test "click, edit, paste and send in demo" {
+    provide { std.sys.Host } {
+        let s = demo()
+        assert consume(mut s, "\x1b[<0;5;8M\x1b[<0;45;22Mhi\x1b[D!", 100, 25)
+        assert s.selected == 1
+        assert draft(s) == "h!i"
+        assert consume(mut s, "\x1b[200~a\nb\x1b[201~", 100, 25)
+        assert draft(s) == "h!a\nbi"
+        assert consume(mut s, "\x1b[<0;93;23M", 100, 25)
+        assert s.threads[1].history.len() == 3
+        assert consume(mut s, "\x1b[<64;50;8M", 100, 25)
+        assert s.scroll == 3
+    }
+}
+
+test "new thread chooser and shifted return" {
+    provide { std.sys.Host } {
+        let s = demo()
+        s.choices = [Choice { provider: "local", name: "Test", model: "small" }]
+        assert consume(mut s, "n", 145, 34)
+        assert s.choosing_project && s.choices[0].name == "No project"
+        assert consume(mut s, "\x1b[B\rone\x1b[13;2utwo\x10\r", 145, 34)
+        assert draft(s) == "one\ntwo"
+        assert s.destination == "orbit" && s.new_model == "small"
+        assert consume(mut s, "\x1b[27;2;13~three", 145, 34)
+        assert draft(s) == "one\ntwo\nthree"
+        assert frame(mut s,145,34).contains("three")
+    }
+}
+
+priv fn normalize(raw: str) -> str {
+    if raw == "\x1b[106;5u" { return "\n" }
+    if raw == "\x1b[112;5u" { return "\x10" }
+    if raw == "\x1b[113;5u" { return "\x11" }
+    if raw == "\x1b[99;5u" { return "\x03" }
+    if raw == "\x1b[117;5u" { return "\x15" }
+    if raw == "\x1b[114;5u" { return "\x12" }
+    if raw == "\x1b[110;5u" { return "\x0e" }
+    if raw == "\x1b[97;5u" { return "\x01" }
+    if raw == "\x1b[101;5u" { return "\x05" }
+    if raw == "\x1b[27u" { return "\x1b" }
+    raw.clone()
+}
+
+test "usage returns to workspace by keyboard and mouse" {
+    let s = demo()
+    let count = s.info.len()
+    provide { std.sys.Host } {
+        assert consume(mut s,"u",152,42)
+        assert s.usage_open && frame(mut s,152,42).contains("Back to workspace")
+        assert consume(mut s,"u",152,42)
+        assert !s.usage_open && s.info.len() == count
+        assert consume(mut s,"u\x1b[<0;140;36M",152,42)
+        assert !s.usage_open && s.info.len() == count
+    }
+}

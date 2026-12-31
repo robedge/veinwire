@@ -1,0 +1,135 @@
+namespace pulse
+
+priv fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) needs { std.sys.Tty, std.sys.Stdio } {
+    std.sys.Stdio.write_out("\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[<u\x1b[?1049l") ?? ()
+    std.sys.Tty.restore(fd, mode) ?? ()
+}
+
+priv fn run(mut s: State, fd: std.os.Fd) needs { std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let mode = std.sys.Tty.raw_mode(fd)?
+    defer restore(fd, mode)
+    std.sys.Stdio.write_out("\x1b[?1049h\x1b[>1u\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[H  PULSE / Loading threads…")?
+    if !s.demo { refresh(mut s, "") }
+    let buf = std.bytes.Bytes.new()
+    let next: u64 = if s.connected { std.sys.Clock.now()+180000000 } else { 0 }
+    let sections = std.sys.Clock.now() + 5000000000
+    let sample: u64 = 0
+    let redraw = true
+    let rt = runtime(80,24)
+    let last_w: u64 = 0
+    let last_h: u64 = 0
+    loop {
+        let size = std.sys.Tty.winsize(fd)?
+        let w = size.cols.to_u64()
+        let h = size.rows.to_u64()
+        let d = layout(s,if w<64 { 64 } else { w },if h<14 { 14 } else { h })
+        let now = std.sys.Clock.now()
+        if !s.demo && now >= sections {
+            if sync_sections(mut s) { redraw = true }
+            sections = now + 5000000000
+        }
+        if now >= sample && d.right > 0 {
+            s.stats = resources()
+            sample = now + 10000000000
+            redraw = true
+        }
+        if s.want_older { fetch_older(mut s,d); redraw = true }
+        if now >= next {
+            let width = message_width(d)
+            if follow(mut s, width) { redraw = true }
+            let busy = s.selected < s.threads.len() && active(s.threads[s.selected].status)
+            let delay: u64 = if s.demo { 90000000 } else if !s.connected { 3500000000 } else if busy { 180000000 } else { 1600000000 }
+            next = now + delay
+        }
+        if redraw || w != last_w || h != last_h {
+            if w < 64 || h < 14 {
+                std.sys.Stdio.write_out("\x1b[2J\x1b[HResize to 64 × 14 or larger. Ctrl-Q quits.")?
+            } else {
+                if w != last_w || h != last_h { rt.resize(size.cols,size.rows); terminal.invalidate(mut rt.grid) }
+                if s.full_paint { terminal.invalidate(mut rt.grid); s.full_paint = false }
+                let page = surface(mut s,d)
+                paint(mut rt,page,now)
+                if !rt.out.is_empty() { std.sys.Stdio.write_out(rt.out.view_of())? }
+            }
+            last_w = w
+            last_h = h
+            redraw = false
+        }
+        let remaining = next.saturating_sub(std.sys.Clock.now())
+        let wait = if remaining < 250000000 { remaining } else { 250000000 }
+        let n = std.sys.read_fd_within(0, "pulse", mut buf, wait, true) catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .TimedOut { continue }
+                fail std.sys.IoError { kind, path }
+            }
+        }
+        if n == 0 { return }
+        let input = buf.to_str() catch {
+            std.Malformed { at } => {
+                if buf.len() - at < 4 { continue }
+                buf.clear()
+                s.notice = "Invalid UTF-8 input"
+                continue
+            }
+        }
+        // Keep a partial paste delimiter until the next read.
+        if incomplete(input, s.pasting) { continue }
+        buf.clear()
+        let was = s.selected
+        if !consume(mut s, input, w, h) { return }
+        if was != s.selected && s.connected { next = std.sys.Clock.now()+180000000 }
+        else if input.contains("\r") { next = 0 }
+        redraw = true
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        let arg = if args.len() > 0 { args[0].clone() } else { "--all" }
+        if arg == "--help" || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+            std.sys.Stdio.write_out("Run in a terminal: pulse [project-path | --all | --demo]\n")?
+            return
+        }
+        let s = if arg == "--demo" { demo() } else { State { project: arg.clone() } }
+        let home = std.sys.Env.var("HOME") ?? ""
+        let base = std.sys.Env.var("T3CODE_HOME") ?? "$home/.t3"
+        s.root = std.sys.Env.var("PULSE_ROOT") ?? "."
+        s.hosted = (std.sys.Env.var("PULSE_OWNS_HOST") ?? "") == "1"
+        s.db = "$base/userdata/statev2.sqlite"
+        let config = std.sys.Fs.read_text("$base/userdata/settings.json") ?? ""
+        let manifest = std.sys.Fs.read_text("$base/userdata/model-manifest.json") ?? ""
+        let codex = std.sys.Env.var("CODEX_HOME") ?? "$home/.codex"
+        let cache = std.sys.Fs.read_text("$codex/models_cache.json") ?? ""
+        s.choices = catalog(s,config,manifest,cache) ?? []
+        for c in s.choices { let _ = s.provider_names.insert(c.provider.clone(),c.name.replace(" · recent","")) }
+        if s.demo && s.choices.is_empty() { s.choices = [Choice { provider: "demo", name: "Demo", model: "local" }] }
+        let fd = std.os.from_raw(0)
+        defer { let _ = std.os.into_raw(move fd) }
+        run(mut s, fd)?
+    }
+}
+
+priv fn incomplete(input: str, pasting: bool) -> bool {
+    let at = input.len()
+    while at > 0 && input.len() - at < 32 {
+        at -= 1
+        if input.byte(at) == 27 {
+            let tail = input[at..].clone()
+            if tail == "\x1b" { return pasting || input.contains("\x1b[200~") }
+            if !tail.starts_with("\x1b[") { return false }
+            for i in 2..tail.len() {
+                if tail.byte(i) >= 64 { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+test "split mouse and paste reports" {
+    assert incomplete("\x1b[<0;15;", false)
+    assert incomplete("text\x1b[20", true)
+    assert !incomplete("\x1b[201~", true)
+    assert !incomplete("\x1b", false)
+}

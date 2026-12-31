@@ -1,0 +1,267 @@
+namespace pulse
+
+priv struct Row { name: str = "", count: u64 = 0, label: str, index: u64, key: str = "" }
+priv fn section(t: Thread) -> u64 {
+    if t.settled { 2 } else if active(t.status) || t.status == "waiting" { 1 } else { 0 }
+}
+priv fn sidebar(s: State) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let n = s.threads.len()
+    for bucket in 0..3 {
+        let members: Vec<u64> = []
+        let groups: Vec<str> = []
+        for i in 0..n {
+            let t = s.threads[i]
+            if !s.include_secondary && t.secondary { continue }
+            if section(t) != bucket { continue }
+            members.push(i)
+            if !t.group.is_empty() && !groups.contains(t.group) { groups.push(t.group.clone()) }
+        }
+        let count = members.len()
+        if bucket == 2 {
+            let arrow = if s.expanded { "▾" } else { "▸" }
+            rows.push(Row { index: n, key: "settled", count, label: "$arrow Settled  $count  [s]" })
+            if !s.expanded { continue }
+        } else {
+            let name = if bucket == 0 { "DONE" } else { "WORKING" }
+            rows.push(Row { index: n, name: name.clone(), count, label: "$name  $count" })
+        }
+        groups.push("")
+        for id in groups {
+            let items: Vec<u64> = []
+            for i in members {
+                if s.threads[i].group == id { items.push(i) }
+            }
+            if !id.is_empty() {
+                let key = "$bucket/$id"
+                let open = s.open_groups.contains(key)
+                let arrow = if open { "▾" } else { "▸" }
+                let name = s.threads[items[0]].group_name.clone()
+                rows.push(Row { index: n, key: key.clone(), name: "$arrow $name", count: items.len(), label: "$arrow $name  ${items.len()}" })
+                if !open { continue }
+            }
+            for i in items {
+                let indent = if id.is_empty() { "" } else { "  " }
+                let t = s.threads[i]
+                let icon = if bucket == 1 { "●" } else if t.status == "failed" { "!" } else { "·" }
+                rows.push(Row { index: i, label: "$indent$icon ${t.title}" })
+            }
+        }
+    }
+    rows
+}
+
+priv fn toggle(mut s: State, key: str) {
+    s.focus = key.clone()
+    if key == "settled" {
+        s.expanded = !s.expanded
+        if !s.expanded { s.first = 0 }
+    } else {
+        for i in 0..s.open_groups.len() {
+            if s.open_groups[i] == key {
+                let _ = s.open_groups.try_remove(i)
+                return
+            }
+        }
+        s.open_groups.push(key.clone())
+    }
+}
+
+priv fn window(mut s: State, rows: Vec<Row>, height: u64) -> Vec<u64> {
+    let work = rows.len()
+    let settled = rows.len()
+    let pos = rows.len()
+    for j in 0..rows.len() {
+        if rows[j].label.starts_with("WORKING ") { work = j }
+        if rows[j].key == "settled" { settled = j }
+        if (!s.focus.is_empty() && rows[j].key == s.focus) || (s.focus.is_empty() && s.selected < s.threads.len() && rows[j].index == s.selected) { pos = j }
+    }
+    let lower = if s.expanded { smaller(height/2,rows.len()-settled) } else { 1 }
+    let gap: u64 = if height>=23 { 1 } else { 0 }
+    let middle = smaller(height/3,settled-work+gap)
+    let upper = height-middle-lower
+    let result: Vec<u64> = []
+    for bucket in 0..3 {
+        let start = if bucket == 0 { 0 } else if bucket == 1 { work } else { settled }
+        let cap = if bucket == 0 { upper } else if bucket == 1 { middle } else { lower }
+        let end = if bucket == 0 { work } else if bucket == 1 { settled } else { rows.len() }
+        let first = if bucket == 0 { s.first } else if bucket == 1 { s.work_first } else { s.old_first }
+        if pos >= start && pos < end {
+            if pos == start || pos < start + 1 + first { first = pos-start }
+            if pos >= start+first+cap { first = pos-start+1-cap }
+            if pos > start && pos < start+1+first { first = pos-start-1 }
+        }
+        if end-start <= cap { first = 0 }
+        else if first > end-start-cap { first = end-start-cap }
+        if bucket == 0 { s.first = first } else if bucket == 1 { s.work_first = first } else { s.old_first = first }
+        result.push(start)
+        for j in 1..cap {
+            if bucket==1 && j==cap-1 && end-start < cap { result.push(rows.len()); continue }
+            let ix = start+first+j
+            result.push(if ix < end { ix } else { rows.len() })
+        }
+    }
+    result
+}
+
+priv fn change(mut s: State, up: bool) needs { std.sys.Process, std.sys.Stdio } {
+    let rows = sidebar(s)
+    let n = s.threads.len()
+    let pos = rows.len()
+    for j in 0..rows.len() {
+        if (!s.focus.is_empty() && rows[j].key == s.focus) || (s.focus.is_empty() && s.selected < n && rows[j].index == s.selected) { pos = j; break }
+    }
+    if pos == rows.len() && !up { pos = 0 }
+    loop {
+        if up && pos > 0 { pos -= 1 }
+        else if !up && pos + 1 < rows.len() { pos += 1 }
+        else { return }
+        if !rows[pos].key.is_empty() { s.focus = rows[pos].key.clone(); s.composing = false; return }
+        if rows[pos].index < n { open_thread(mut s, rows[pos].index); return }
+    }
+}
+
+test "status buckets and nested desktop groups" {
+    let s = State { threads: threads("[{\"threadId\":\"z\",\"title\":\"old\",\"settled\":true},{\"threadId\":\"x\",\"title\":\"active\",\"status\":\"running\"},{\"threadId\":\"a\",\"title\":\"ready\",\"group\":{\"id\":\"r\",\"name\":\"Reviews\"}}]")? }
+    let rows = sidebar(s)
+    assert rows[1].label.contains("Reviews")
+    assert rows[3].index == 1
+    assert rows[4].key == "settled"
+    assert window(mut s, rows, 10)[9] == 4
+    toggle(mut s, rows[1].key)
+    assert sidebar(s)[2].index == 2
+    toggle(mut s, "settled")
+    assert sidebar(s)[6].index == 0
+}
+
+priv fn db_read(s: State, sql: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/sqlite3")
+    cmd.args = ["-batch", "-init", "/dev/null", "-readonly", s.db.clone(), sql.clone()]
+    cmd.timeout_ns = 3000000000
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => { return .None },
+        std.sys.IoError { .. } => { return .None }
+    }
+    .Some(result.stdout)
+}
+
+priv fn all_threads(s: State) -> Option<str> needs { std.sys.Process } {
+    db_read(s, "SELECT json_group_array(json_object('threadId',thread_id,'projectId',project_id,'project',project,'secondary',json(secondary),'title',title,'status',phase,'model',model,'effortArg',effort_arg,'providerInstanceId',provider,'group',json(grp),'settled',json(CASE WHEN settled='settled' THEN 'true' ELSE 'false' END))) FROM (SELECT t.thread_id,t.project_id,p.title AS project,t.title,CASE WHEN json_extract(t.payload_json,'$.workflowRun') IS NOT NULL OR json_extract(t.payload_json,'$.lineage.parentThreadId') IS NOT NULL THEN 'true' ELSE 'false' END AS secondary,CASE WHEN EXISTS(SELECT 1 FROM orchestration_v2_projection_provider_threads pt WHERE pt.provider_thread_id=t.active_provider_thread_id AND json_array_length(pt.payload_json,'$.pendingBackgroundTasks')>0) THEN 'waiting' ELSE coalesce((SELECT status FROM orchestration_v2_projection_runs r WHERE r.thread_id=t.thread_id ORDER BY ordinal DESC LIMIT 1),'idle') END AS phase,json_extract(t.payload_json,'$.modelSelection.model') AS model,(SELECT json_extract(o.value,'$.id') || '=' || json_extract(o.value,'$.value') FROM json_each(t.payload_json,'$.modelSelection.options') o WHERE json_extract(o.value,'$.id') IN ('effort','reasoningEffort','reasoning_effort') LIMIT 1) AS effort_arg,json_extract(t.payload_json,'$.modelSelection.instanceId') AS provider,json_extract(t.payload_json,'$.group') AS grp,json_extract(t.payload_json,'$.settledOverride') AS settled FROM orchestration_v2_projection_threads t JOIN projection_projects p ON t.project_id=p.project_id WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL ORDER BY t.updated_at DESC);")
+}
+priv fn smaller(a: u64,b: u64) -> u64 { if a < b { a } else { b } }
+test "large lists reserve the bottom rows" {
+    let s = State {}
+    for j in 0..20 { s.threads.push(Thread { id: "$j", title: "Done" }) }
+    s.threads.push(Thread { id: "live", title: "Active", status: "running" })
+    let rows = sidebar(s)
+    let visible = window(mut s,rows,14)
+    assert rows[visible[11]].label.contains("WORKING")
+    assert rows[visible[12]].index == 20
+    assert rows[visible[13]].key == "settled"
+}
+
+// Keep background threads in the right section without reloading the open draft.
+priv fn sync_sections(mut s: State) -> bool needs { std.sys.Process } {
+    let .Some(raw) = db_read(s,"SELECT json_group_array(json_object('threadId',t.thread_id,'status',CASE WHEN EXISTS(SELECT 1 FROM orchestration_v2_projection_provider_threads pt WHERE pt.provider_thread_id=t.active_provider_thread_id AND json_array_length(pt.payload_json,'$.pendingBackgroundTasks')>0) THEN 'waiting' ELSE coalesce((SELECT status FROM orchestration_v2_projection_runs r WHERE r.thread_id=t.thread_id ORDER BY ordinal DESC LIMIT 1),'idle') END,'settled',json(CASE WHEN json_extract(t.payload_json,'$.settledOverride')='settled' THEN 'true' ELSE 'false' END),'group',json_extract(t.payload_json,'$.group'))) FROM orchestration_v2_projection_threads t WHERE t.archived_at IS NULL AND t.deleted_at IS NULL;") else { return false }
+    let latest = threads(raw) ?? []
+    let lookup = Map.new<str,u64>()
+    for j in 0..latest.len() { let _ = lookup.insert(latest[j].id.clone(),j) }
+    let changed = false
+    for i in 0..s.threads.len() {
+        let .Some(j) = lookup.get_cloned(s.threads[i].id) else { continue }
+        if i != s.selected && s.threads[i].status != latest[j].status {
+            s.threads[i].status = latest[j].status.clone()
+            changed = true
+        }
+        if s.threads[i].settled != latest[j].settled {
+            s.threads[i].settled = latest[j].settled
+            changed = true
+        }
+        if (s.threads[i].group != latest[j].group || s.threads[i].group_name != latest[j].group_name) {
+            s.threads[i].group = latest[j].group.clone()
+            s.threads[i].group_name = latest[j].group_name.clone()
+            changed = true
+        }
+    }
+    changed
+}
+
+// Desktop groups span projects. Keep the project filter for ungrouped rows.
+priv fn include_groups(mut rows: Vec<Thread>, global: Vec<Thread>) {
+    let by_id = Map.new<str,u64>()
+    for j in 0..rows.len() { let _ = by_id.insert(rows[j].id.clone(),j) }
+    for t in global {
+        if by_id.get_cloned(t.id) is .Some(i) {
+            rows[i].effort = t.effort.clone()
+            rows[i].secondary = t.secondary
+            rows[i].project_name = t.project_name.clone()
+            rows[i].group = t.group.clone()
+            rows[i].group_name = t.group_name.clone()
+        } else if !t.group.is_empty() {
+            rows.push(Thread { effort: t.effort.clone(), secondary: t.secondary, id: t.id.clone(), title: t.title.clone(), provider: t.provider.clone(),
+                project_id: t.project_id.clone(), project_name: t.project_name.clone(),
+                model: t.model.clone(), status: t.status.clone(), settled: t.settled,
+                group: t.group.clone(), group_name: t.group_name.clone() })
+        }
+    }
+}
+
+test "project sidebar includes desktop groups without duplicates" {
+    let rows: Vec<Thread> = [Thread { id: "1", title: "Here" }]
+    let all: Vec<Thread> = [Thread { id: "1", title: "Here", group: "a", group_name: "Reviews" },
+        Thread { id: "2", title: "Elsewhere", group: "b", group_name: "Platform" },
+        Thread { id: "3", title: "Unrelated" }]
+    include_groups(mut rows,all)
+    assert rows.len() == 2
+    assert rows[0].group_name == "Reviews"
+    assert rows[1].group_name == "Platform"
+}
+
+priv fn visible_count(s: State) -> u64 {
+    let count: u64 = 0
+    for t in s.threads { if s.include_secondary || !t.secondary { count += 1 } }
+    count
+}
+
+test "workflow runs and child chats are excluded without hiding real reviews" {
+    let s = State { threads: threads("[{\"threadId\":\"1\",\"title\":\"Design: real\",\"group\":{\"id\":\"a\",\"name\":\"Reviews\"}},{\"threadId\":\"2\",\"workflowRun\":{}},{\"threadId\":\"3\",\"parentThreadId\":\"1\"},{\"threadId\":\"4\",\"secondary\":true,\"settled\":true}]")? }
+    assert visible_count(s) == 1
+    assert sidebar(s)[0].label == "DONE  1"
+    assert sidebar(s)[1].label.contains("Reviews")
+    assert sidebar(s)[3].label.contains("Settled  0")
+    s.include_secondary = true
+    assert visible_count(s) == 4
+}
+
+// Reclaim unused navigation rows for project metadata. A duplicate index keeps
+// the second line in the same hit target, including after group expansion.
+priv fn nav_slots(mut s: State,rows: Vec<Row>,height: u64) -> Vec<u64> {
+    let shown = window(mut s,rows,height)
+    if height<22 { return shown }
+    let space: u64 = 0
+    let items: u64 = 0
+    let stop: u64 = 0
+    for ix in shown {
+        if ix == rows.len() { space += 1 }
+        else if rows[ix].label.starts_with("WORKING ") { break }
+        else if rows[ix].index < s.threads.len() { items += 1 }
+        stop += 1
+    }
+    if space < items || items == 0 { return shown }
+    let result: Vec<u64> = []
+    let gaps = space >= items*2+1
+    for y in 0..stop {
+        let ix = shown[y]
+        if ix >= rows.len() { continue }
+        result.push(ix)
+        if rows[ix].index < s.threads.len() {
+            result.push(ix)
+            if gaps { result.push(rows.len()) }
+        } else if gaps && (y==0 || (y+1<stop && shown[y+1]<rows.len() && rows[shown[y+1]].index<s.threads.len())) && result.len()==1 {
+            result.push(rows.len())
+        }
+    }
+    while result.len()<stop { result.push(rows.len()) }
+    for y in stop..shown.len() { result.push(shown[y]) }
+    result
+}

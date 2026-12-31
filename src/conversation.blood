@@ -1,0 +1,168 @@
+namespace pulse
+
+priv fn editor_row(d: Layout) -> u64 { d.h-d.tail+if d.tail>6 { 3 } else { 2 } }
+priv fn model_row(d: Layout) -> u64 { editor_row(d)+d.editor }
+priv fn message_width(d: Layout) -> u64 { d.center-2*d.margin }
+
+priv fn header(s: State,d: Layout,mut pane: Pane) {
+    let i = s.selected
+    let has = i < s.threads.len()
+    let title = if has { clean(s.threads[i].title) } else { "New thread" }
+    let status = if has { s.threads[i].status.clone() } else { "draft" }
+    let project = if has { s.threads[i].project_name.clone() } else { s.destination_name.clone() }
+    let project_label = if project.is_empty() { if s.project == "--all" { "All projects" } else { clean(s.project) } } else { project.clone() }
+    if d.head == 4 { blank(mut pane) }
+    single(mut pane,title,WHITE,true,d.margin)
+    if d.head == 4 {
+        let line = Band { bg: BASE }
+        let hue = if status == "completed" { GREEN } else if status == "failed" { CORAL } else if status == "idle" { SUBTLE } else { GOLD }
+        let size = message_width(d)
+        let tag = clip_label(status,smaller(16,status.str_width()))
+        add(mut line," ".repeat(d.margin),SOFT)
+        add(mut line,clip_label(project_label,size-tag.str_width()-3),SOFT)
+        add(mut line," ● ",hue)
+        add(mut line,tag,hue)
+        pane.bands.push(move line)
+    }
+    single(mut pane,rule(message_width(d)),EDGE,false,d.margin)
+}
+
+priv fn compose_border(mut pane: Pane,d: Layout,top: bool,color: u32) {
+    let pad = d.margin-1
+    let mid = rule(message_width(d))
+    let text = if top { "╭$mid╮" } else { "╰$mid╯" }
+    single(mut pane,text,color,false,pad)
+}
+
+priv fn footer(s: State,d: Layout,mut page: Surface) {
+    let i = s.selected
+    let count = s.threads.len()
+    let hint = if s.grouping { "New group name  ·  Enter to save" }
+        else if s.picker { "" }
+        else if !s.notice.is_empty() { s.notice.clone() }
+        else if !s.connected && !s.demo && i < count { "Live feed unavailable · retrying" }
+        else if !s.task.is_empty() { s.task.clone() }
+        else if s.scroll > 0 { "↑  ${s.scroll} lines above latest    End  Jump to latest" }
+        else if i < count && active(s.threads[i].status) { "●  Following agent output" }
+        else { "" }
+    single(mut page.center,hint,if s.task.is_empty() { SOFT } else { GOLD },false,d.margin)
+    let focus = (s.composing || s.grouping) && !s.picker
+    let stroke = if focus { CORAL } else { EDGE }
+    if d.tail>6 { compose_border(mut page.center,d,true,stroke) }
+    let draft_text = if s.grouping { s.buffer.clone() } else { draft(s) }
+    let width = message_width(d)-5
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    let begin: u64 = 0
+    let col: u64 = 0
+    let cy: u64 = 0
+    let cx: u64 = 0
+    let cursor = if !s.composing || s.cursor>draft_text.len() { draft_text.len() } else { s.cursor }
+    while at < draft_text.len() {
+        let end = draft_text.next_grapheme(at)
+        let size = draft_text[at..end].str_width()
+        if col+size > width {
+            parts.push(draft_text[begin..at].clone())
+            col = 0
+            begin = at
+        }
+        if at == cursor { cy = parts.len(); cx = col }
+        if draft_text.byte(at) == 10 {
+            parts.push(draft_text[begin..at].clone())
+            begin = end
+            col = 0
+        } else { col += size }
+        at = end
+    }
+    if at == cursor { cy = parts.len(); cx = col }
+    parts.push(draft_text[begin..].clone())
+    let top = if cy>=d.editor { cy+1-d.editor } else { 0 }
+    let pad = " ".repeat(d.margin-1)
+    for j in 0..d.editor {
+        let line = Band { bg: BASE }
+        let empty = draft_text.is_empty() && !focus && j == 0
+        let value = if empty { "Write a message…" } else if top+j < parts.len() { parts[top+j].clone() } else { "" }
+        add(mut line,"$pad│",stroke)
+        add(mut line,if j == 0 { " › " } else { "   " },CORAL,true,FIELD)
+        add(mut line,fit(value,width+2),if empty { SUBTLE } else { WHITE },false,FIELD)
+        add(mut line,"│",stroke)
+        page.center.bands.push(move line)
+    }
+    let instance = if i<count { s.threads[i].provider.clone() } else { s.new_provider.clone() }
+    let provider = s.provider_names.get_cloned(instance) ?? instance.clone()
+    let model = if i<count { s.threads[i].model.clone() } else { s.new_model.clone() }
+    let label = if model.is_empty() { "Project default" } else if provider.is_empty() || provider == model { model.clone() } else { "$provider / $model" }
+    let line = Band { bg: BASE }
+    add(mut line,"$pad│",stroke)
+    add(mut line," ▾ ",PINK,false,FIELD)
+    let effort = current_effort(s)
+    let budget = message_width(d)-13
+    let tag = if effort.is_empty() { "" } else { "  ·  ${effort_name(effort)}" }
+    let size = if tag.str_width()+8 < budget { tag.str_width() } else { 0 }
+    add(mut line,clip_label(label,budget-size),SOFT,false,FIELD)
+    if size>0 { add(mut line,tag,PINK,true,FIELD) }
+    add(mut line," Send ↵ ",if draft_text.is_empty() { SOFT } else { BASE },true,if draft_text.is_empty() { EDGE } else { BLOOD })
+    add(mut line,"  ",TEXT,false,FIELD)
+    add(mut line,"│",stroke)
+    page.center.bands.push(move line)
+    if d.tail>6 { compose_border(mut page.center,d,false,stroke) }
+    let keys = if !s.menu.is_empty() { "↑↓ Choose    Enter Apply    Esc Cancel" } else if s.picker {
+            if s.picking_effort { "↑↓ Choose    Enter Apply    Esc Back" }
+            else { "↑↓ Choose    Enter Select    Esc Cancel" }
+        } else if s.grouping { "Enter  Apply     Esc  Cancel" }
+        else if s.composing { if width>=53 { "↵ Send    Shift+↵ New line    ^P Model    Esc Browse" } else { "↵ Send   ^J New line   Esc Browse" } }
+        else if width>=65 { "↑↓ Browse    i Write    n New    m Model    g Organize    q Quit" }
+        else if width>=43 { "↑↓ Browse   i Write   n New   m Model   q Quit" }
+        else { "i Write   n New   m Model   q Quit" }
+    single(mut page.center,keys,SUBTLE,false,d.margin)
+    if d.tail==10 { blank(mut page.center) }
+    page.caret = focus
+    page.cx = d.left+d.margin+3+cx
+    page.cy = editor_row(d)-1+cy-top
+}
+
+priv struct LinkHit { row: u64, start: u64, end: u64, url: str }
+
+priv fn surface(mut s: State,d: Layout) -> Surface {
+    let rows = sidebar(s)
+    let shown = nav_slots(mut s,rows,d.nav)
+    let page = Surface { left: nav_pane(s,d,rows,shown), center: Pane { width: d.center, bg: BASE }, right: context_pane(s,d) }
+    header(s,d,mut page.center)
+    let width = message_width(d)
+    if s.picker || s.cache_width != width {
+        s.cached = if s.picker { picker_view(s,width,d.feed) } else { lines_for(s,width) }
+        s.cache_width = if s.picker { 0 } else { width }
+    }
+    if !s.picker && !s.older.is_empty() && s.older[0].width != width { resize_history(mut s,width) }
+    let past = if s.picker { 0 } else { s.past_lines }
+    let total = past+s.cached.len()
+    let max = total.saturating_sub(d.feed)
+    if !s.picker && s.scroll > max { s.scroll = max }
+    let start = if s.picker { 0 } else { max-s.scroll }
+    s.links.clear()
+    for j in 0..d.feed {
+        if j+start<total {
+            let band = rich_line(history_line(s,j+start,past),d.margin)
+            let x = d.left+1
+            for span in band.spans {
+                let end = x+span.value.str_width()
+                if !s.picker && web_url(span.link) {
+                    s.links.push(LinkHit { row: d.head+j+1, start: x, end, url: span.link.clone() })
+                }
+                x = end
+            }
+            page.center.bands.push(move band)
+        }
+        else { blank(mut page.center) }
+    }
+    footer(s,d,mut page)
+    page
+}
+
+priv fn frame(mut s: State,w: u64,h: u64) -> str {
+    let d = layout(s,w,h)
+    let rt = runtime(w,h)
+    let page = surface(mut s,d)
+    paint(mut rt,page,0)
+    rt.capture_text()
+}

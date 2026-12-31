@@ -1,0 +1,78 @@
+#!/bin/zsh
+# Pulse owns only the server it starts. Never terminate a desktop or service host.
+emulate -L zsh
+setopt NO_UNSET
+root="${0:A:h}"
+export PATH="$HOME/.local/bin:$HOME/.t3/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export T3CODE_HOME="${T3CODE_HOME:-$HOME/.t3}"
+runtime="$T3CODE_HOME/userdata/server-runtime.json"
+server_pid=""
+ui="$root/pulse-ui"
+export PULSE_ROOT="$root"
+if [[ ! -x "$ui" ]]; then
+    print -u2 "Build Pulse in $root first with blood build -o pulse-ui"
+    exit 1
+fi
+if [[ "${1:-}" == --demo || "${1:-}" == --help || ! -t 0 || ! -t 1 ]]; then
+    exec "$ui" "$@"
+fi
+
+function pulse_host_pid {
+    local pid
+    [[ -r "$runtime" ]] || return 1
+    pid=$(/usr/bin/plutil -extract pid raw "$runtime" 2>/dev/null) || return 1
+    [[ "$pid" == <1-> ]] && kill -0 "$pid" 2>/dev/null || return 1
+    print -r -- "$pid"
+}
+
+function pulse_stop_owned_host {
+    if [[ -n "$server_pid" ]]; then
+        kill -TERM "$server_pid" 2>/dev/null
+        wait "$server_pid" 2>/dev/null
+        server_pid=""
+    fi
+}
+
+if pulse_host_pid >/dev/null; then
+    exec "$ui" "$@"
+fi
+
+if ! command -v t3 >/dev/null; then
+    print -u2 'Pulse needs the t3 CLI on PATH. Install the T3 Code command first.'
+    exit 1
+fi
+port="${PULSE_PORT:-3773}"
+if [[ "$port" != <1-65535> ]]; then
+    print -u2 'PULSE_PORT must be a TCP port number.'
+    exit 1
+fi
+host=127.0.0.1
+default_lan=0
+if [[ -f "$root/.pulse-lan" && "$T3CODE_HOME" == "$HOME/.t3" && "$port" == 3773 ]]; then default_lan=1; fi
+lan="${PULSE_LAN:-$default_lan}"
+if [[ "$lan" == 1 ]]; then host=0.0.0.0; fi
+trap pulse_stop_owned_host EXIT
+trap 'exit 130' INT TERM HUP
+print "Pulse  /  Starting T3 on $host:$port …"
+T3CODE_LAN="$lan" t3 serve --base-dir "$T3CODE_HOME" --host "$host" --port "$port" </dev/null >/dev/null 2>&1 &
+server_pid=$!
+for attempt in {1..300}; do
+    if [[ "$(pulse_host_pid)" == "$server_pid" ]]; then
+        if [[ "$(/usr/bin/plutil -extract port raw "$runtime")" != "$port" || "$(/usr/bin/plutil -extract host raw "$runtime")" != "$host" ]]; then
+            print -u2 "T3 did not bind the requested address $host:$port."
+            exit 1
+        fi
+        export PULSE_OWNS_HOST=1
+        "$ui" "$@"
+        exit $?
+    fi
+    if ! kill -0 "$server_pid" 2>/dev/null; then
+        wait "$server_pid" 2>/dev/null
+        server_pid=""
+        if pulse_host_pid >/dev/null; then exec "$ui" "$@"; fi
+        break
+    fi
+    /bin/sleep 0.1
+done
+print -u2 "T3 could not start on $host:$port. Check t3 status and whether the port is in use."
+exit 1

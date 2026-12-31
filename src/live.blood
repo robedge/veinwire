@@ -1,0 +1,77 @@
+namespace pulse
+priv fn active(status: str) -> bool {
+    status == "queued" || status == "preparing" || status == "starting" || status == "running" || status == "streaming"
+}
+
+priv fn update_live(mut s: State, raw: str, width: u64) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let tag = root.field("tag")?.as_str()?
+    let label = clean(root.opt_str("task")? ?? "")
+    let elapsed = root.opt_u64("seconds")? ?? 0
+    let mins = elapsed / 60
+    let secs = elapsed % 60
+    let task = if label.is_empty() { "" } else { "$label  $mins m $secs s" }
+    let task_changed = task != s.task
+    s.task = task.clone()
+    if tag == s.tag && s.connected { return task_changed }
+    let status = clean(root.field("status")?.as_str()?)
+    let writing = root.field("writing")?.as_u64()? > 0
+    let history = messages(raw)?
+    if !s.paged { s.before = boundary(raw)? }
+    let old = if s.scroll > 0 && s.cache_width == width { s.cached.len() } else { 0 }
+    s.cache_width = 0
+    s.threads[s.selected].history = move history
+    s.threads[s.selected].status = if writing && active(status) { "streaming" } else { status.clone() }
+    if old > 0 {
+        s.cached = lines_for(s,width)
+        s.cache_width = width
+        s.scroll = (s.scroll+s.cached.len()).saturating_sub(old)
+    }
+    s.cli_limit = 0
+    s.connected = true
+    s.tag = tag
+    true
+}
+
+priv fn follow(mut s: State, width: u64) -> bool needs { std.sys.Process } {
+    let i = s.selected
+    if i >= s.threads.len() { return false }
+    if s.demo {
+        let n = s.threads[i].history.len()
+        if n == 0 || s.threads[i].status != "streaming" { return false }
+        s.cache_width = 0
+        let text = "Demo only. No message was sent to T3. In a connected project, the agent’s reply appears here as it writes. You can keep typing your next prompt."
+        let at = s.threads[i].history[n - 1].body.len()
+        let end = if at + 5 < text.len() { text.floor_char_boundary(at + 5) } else { text.len() }
+        s.threads[i].history[n - 1].body = text[0..end].clone()
+        if end == text.len() { s.threads[i].status = "completed" }
+        return true
+    }
+    let id = s.threads[i].id.clone()
+    let output = if db_read(s,query(id,s.tag,s.anchor)) is .Some(data) { data.clone() }
+        else { db_read(s,query(id,s.tag,s.anchor,false)) ?? "" }
+    update_live(mut s, output, width) catch { std.json.Bad { .. } => offline(mut s) }
+}
+
+priv fn offline(mut s: State) -> bool {
+    let changed = s.connected || !s.tag.is_empty()
+    s.connected = false
+    s.tag = ""
+    changed
+}
+
+test "partial replies preserve drafts and replace earlier text" {
+    let s = State { threads: [Thread { id: "a", title: "run", draft: "typing" }], composing: true, cursor: 3 }
+    assert update_live(mut s, "{\"tag\":\"1\",\"status\":\"running\",\"writing\":1,\"messages\":[{\"role\":\"assistant\",\"text\":\"Hel\"}]}", 70)?
+    assert s.threads[0].status == "streaming"
+    assert update_live(mut s, "{\"tag\":\"2\",\"status\":\"completed\",\"writing\":0,\"messages\":[{\"role\":\"assistant\",\"text\":\"Hello\"}]}", 70)?
+    assert s.threads[0].history.len() == 1
+    assert s.threads[0].history[0].body == "Hello"
+    assert draft(s) == "typing" && s.cursor == 3 && s.composing
+    assert query("a'b", "").contains("thread_id='a''b'")
+}
+
+test "progress is replaced and separate replies stay visible" {
+    let history = messages("{\"messages\":[{\"role\":\"assistant\",\"runId\":\"1\",\"text\":\"progress\"},{\"role\":\"activity\",\"text\":\"Done\"},{\"role\":\"assistant\",\"runId\":\"1\",\"text\":\"answer\"},{\"role\":\"assistant\",\"runId\":\"2\",\"text\":\"next\"}]}")?
+    assert history.len()==2 && history[0].body=="answer"
+}

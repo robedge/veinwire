@@ -1,0 +1,143 @@
+namespace pulse
+
+priv fn organize(mut s: State) {
+    if s.selected >= s.threads.len() { return }
+    s.composing = false
+    s.focus = ""
+    s.menu_at = 0
+    let t = s.threads[s.selected]
+    s.menu = [
+        Choice { provider: "settle", model: "", name: if t.settled { "Restore thread" } else { "Mark as settled" } },
+        Choice { provider: "create", model: "", name: "+ New group" }
+    ]
+    if !t.group.is_empty() { s.menu.push(Choice { provider: "remove", model: "", name: "Remove from group" }) }
+    let seen: Vec<str> = []
+    for other in s.threads {
+        if other.group.is_empty() || seen.contains(other.group) { continue }
+        seen.push(other.group.clone())
+        let mark = if other.group == t.group { "✓ " } else { "→ " }
+        s.menu.push(Choice { provider: "join", model: other.group.clone(), name: "$mark${other.group_name}" })
+    }
+}
+
+priv fn menu_row(s: State,d: Layout,j: u64) -> Band {
+    let row = Band { bg: RAIL }
+    if j == 0 { add(mut row,"  THREAD ACTIONS",CORAL,true); return row }
+    if j == 1 { add(mut row,"  ${clip_label(s.threads[s.selected].title,d.left-4)}",SOFT); return row }
+    let size = d.nav-2
+    let ix = s.menu_at/size*size+j-2
+    if ix >= s.menu.len() { return row }
+    let selected = ix == s.menu_at
+    if selected { row.bg = TINT }
+    add(mut row,if selected { "  › " } else { "    " },BLOOD)
+    add(mut row,clip_label(s.menu[ix].name,d.left-5),if selected { WHITE } else { TEXT },selected)
+    add(mut row," ",TEXT)
+    row
+}
+
+priv fn settle_thread(mut s: State) needs { std.sys.Process, std.sys.Stdio } {
+    let i = s.selected
+    let restore = s.threads[i].settled
+    if !s.demo {
+        let verb = if restore { "unsettle" } else { "settle" }
+        let id = s.threads[i].id.clone()
+        let .Some(_) = call(mut s,["thread",verb,id,"--json"]) else { return }
+    }
+    s.threads[i].settled = !restore
+    s.notice = if restore { "Thread restored" } else { "Thread settled  ·  s to view" }
+    if !restore && !s.expanded { s.focus = "settled" }
+    else { reveal_group(mut s) }
+}
+
+priv fn reveal_group(mut s: State) {
+    let t = s.threads[s.selected]
+    let key = "${section(t)}/${t.group}"
+    if t.settled { s.expanded = true }
+    if !t.group.is_empty() && !s.open_groups.contains(key) { s.open_groups.push(move key) }
+    s.focus = ""
+}
+
+priv fn assign_group(mut s: State, id: str, name: str) needs { std.sys.Process } {
+    let i = s.selected
+    let next = id.clone()
+    if s.demo {
+        if id.is_empty() && !name.is_empty() { next = "demo-$name" }
+    } else {
+        let cmd = std.sys.command("/usr/bin/env")
+        cmd.args = ["ELECTRON_RUN_AS_NODE=1","/Applications/T3 Code (Nightly).app/Contents/MacOS/T3 Code (Nightly)","${s.root}/group.cjs",s.threads[i].id.clone(),id.clone(),name.clone(),s.threads[i].group.clone()]
+        cmd.timeout_ns = 20000000000
+        let result = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => { s.notice = "Check T3 Nightly and refresh"; return },
+            std.sys.Nonzero { output: error } => { s.notice = clean(error.stderr.trim()); return }
+        }
+        next = result.stdout.trim()
+    }
+    s.threads[i].group = next.clone()
+    s.threads[i].group_name = name.clone()
+    reveal_group(mut s)
+    s.notice = if name.is_empty() { "Removed from group" } else { "Grouped in $name" }
+}
+
+priv fn menu_key(mut s: State,key: str,d: Layout) needs { std.sys.Process, std.sys.Stdio } {
+    if key == "\x1b" || key == "g" { s.menu.clear(); return }
+    if key == "\x1b[A" || key.starts_with("\x1b[<64;") { s.menu_at = s.menu_at.saturating_sub(1); return }
+    if key == "\x1b[B" || key.starts_with("\x1b[<65;") { s.menu_at = smaller(s.menu_at+1,s.menu.len()-1); return }
+    if key.starts_with("\x1b[<0;") && key.ends_with("M") {
+        let parts = key[3..key.len()-1].clone().split(";")
+        if parts.len()!=3 { return }
+        let x = std.num.parse_u64(parts[1]) ?? 0
+        let y = std.num.parse_u64(parts[2]) ?? 0
+        if x>d.left || y<=d.head+2 || y>d.head+d.nav { s.menu.clear(); return }
+        let size = d.nav-2
+        let pos = s.menu_at/size*size+y-d.head-3
+        if pos>=s.menu.len() { return }
+        s.menu_at = pos
+    } else if key!="\r" { return }
+    let action = s.menu[s.menu_at].provider.clone()
+    let id = s.menu[s.menu_at].model.clone()
+    s.menu.clear()
+    if action=="create" { s.grouping = true; s.buffer = ""; return }
+    if action=="settle" { settle_thread(mut s); return }
+    if action=="remove" { assign_group(mut s,"",""); return }
+    let name = ""
+    for t in s.threads { if t.group == id { name = t.group_name.clone(); break } }
+    if !name.is_empty() { assign_group(mut s,id,name) }
+}
+
+priv fn group_key(mut s: State,key: str) needs { std.sys.Process } {
+    if key == "\x1b" { s.grouping = false; return }
+    if key == "\x7f" || key == "\x08" {
+        if !s.buffer.is_empty() { s.buffer = s.buffer[0..s.buffer.prev_grapheme(s.buffer.len())].clone() }
+        return
+    }
+    if key != "\r" {
+        let count: u64 = 0
+        for _c in s.buffer.chars() { count += 1 }
+        if key.byte(0)>=32 && count<80 { s.buffer.push(clean(key)) }
+        return
+    }
+    let name = s.buffer.trim()
+    if name.is_empty() { return }
+    let id = ""
+    for t in s.threads { if t.group_name == name { id = t.group.clone(); break } }
+    s.grouping = false
+    assign_group(mut s,id,name)
+}
+
+test "organize threads from the rail" {
+    let s = demo()
+    provide { std.sys.Host } {
+        assert consume(mut s,"g",152,42)
+        assert frame(mut s,152,42).contains("Mark as settled")
+        assert consume(mut s,"\x1b[<0;10;7M",152,42)
+        assert s.threads[0].settled
+        assert consume(mut s,"g\r",152,42)
+        assert !s.threads[0].settled
+        assert consume(mut s,"g\x1b[B\rPlanning\r",152,42)
+        assert s.threads[0].group_name == "Planning"
+        assert consume(mut s,"g\x1b[B\x1b[B\r",152,42)
+        assert s.threads[0].group.is_empty()
+        assert consume(mut s,"g\x1b[B\x1b[B\r",152,42)
+        assert s.threads[0].group_name == "Code review"
+    }
+}

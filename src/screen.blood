@@ -1,0 +1,66 @@
+namespace pulse
+
+priv const INK: str = "\x1b[48;2;9;9;9m"
+priv const PANEL: str = "\x1b[48;2;22;20;21m"
+priv const ACTIVE: str = "\x1b[48;2;62;18;28m"
+priv const RED: str = "\x1b[38;2;255;66;88m"
+priv const LIGHT: str = "\x1b[38;2;255;243;236m"
+priv const MUTED: str = "\x1b[38;2;184;169;177m"
+priv const ROSE: str = "\x1b[38;2;255;147;174m"
+
+priv fn fit(t: str, w: u64) -> str {
+    let text = t.replace("\n", " ")
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < text.len() {
+        let end = text.next_grapheme(at)
+        let size = std.text.grapheme_width(text[at..end])
+        if used + size > w { break }
+        used += size
+        at = end
+    }
+    let out = text[0..at].clone()
+    out.push(" ".repeat(w - used))
+    out
+}
+
+priv fn lines_for(s: State, width: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    if s.selected < s.threads.len() {
+        render_messages(mut lines,s.threads[s.selected].history,width)
+    }
+    if lines.is_empty() {
+        lines.push("$RED  ▛▀▀▜  ▀▀▀▜")
+        lines.push("$RED    ▌    ▀▀▜")
+        lines.push("$RED    ▌   ▄▄▄▟")
+        lines.push("")
+        lines.push("$LIGHT  What are we building?")
+        lines.push("$MUTED  Click the prompt or press i to type.")
+        lines.push("")
+    }
+    lines
+}
+
+test "terminal content stays inside its cells" {
+    assert fit("界ab", 3) == "界a"
+    assert clean("\x1b[2J") == "[2J"
+    let s = State {}
+    assert frame(mut s, 90, 25).contains("PULSE")
+}
+
+
+test "wrap prose at spaces" {
+    let s = State { threads: [Thread { id: "1", title: "test", history: [Message { role: "assistant", body: "read the next prompt" }] }] }
+    let rows = lines_for(s, 11)
+    assert rows[1].contains("read the")
+    assert rows[2].contains("next prompt")
+}
+
+priv fn render_messages(mut lines: Vec<str>, history: Vec<Message>, width: u64) {
+        for m in history {
+            if m.role == "activity" { continue }
+            lines.push(if m.role == "user" { "$ROSE\x1b[1m› You" } else if m.role == "assistant" { "$RED\x1b[1m◆ Agent" } else { "$MUTED• System" })
+            markdown(mut lines, m.body, width)
+            lines.push("")
+        }
+}
